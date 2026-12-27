@@ -1,0 +1,10 @@
+[package]
+name = "tjs2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency TJS2 script engine for the krkr Rust reimplementation."
+
+# Intentionally no dependencies: the TJS2 VM / compiler is a self-contained
+# crate. Decoding libraries belong to the other krkr crates, not here.
+[dependencies]

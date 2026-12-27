@@ -1,0 +1,16 @@
+[package]
+name = "krkr-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line entry point for Kirilume (krkr Rust reimplementation)."
+
+[dependencies]
+tjs2 = { path = "../tjs2" }
+krkr-core = { path = "../krkr-core" }
+krkr-plugin = { path = "../krkr-plugin" }
+clap = { version = "4", features = ["derive"] }
+
+[[bin]]
+name = "kirilume"
+path = "src/main.rs"

@@ -1,0 +1,5 @@
+/target
+*.log
+.DS_Store
+# The root .gitignore ignores every Cargo.lock; this app pins its own.
+!Cargo.lock

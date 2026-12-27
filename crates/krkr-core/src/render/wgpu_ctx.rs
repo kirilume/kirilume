@@ -1,0 +1,562 @@
+//! Shared wgpu runtime used by GPU renderers (DrawDeviceD3D backend, emote).
+//!
+//! Mirrors the presentation half of the reference `TVPCompositor` +
+//! `iTVPRenderBackend`: one device/queue/surface per engine; plugins create
+//! their own textures, pipelines and render into [`FrameTexture`]s, then call
+//! [`WgpuHost::present_frame`] (visible window) or [`WgpuHost::read_frame`]
+//! (offscreen capture).
+
+use std::sync::{Arc, Mutex, OnceLock};
+
+use winit::window::Window;
+
+const PRESENT_WGSL: &str = include_str!("present.wgsl");
+
+pub const FRAME_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+#[derive(Clone)]
+pub struct FrameTexture {
+    pub texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
+    pub width: u32,
+    pub height: u32,
+}
+
+struct SurfaceState {
+    surface: Option<wgpu::Surface<'static>>,
+    config: Option<wgpu::SurfaceConfiguration>,
+}
+
+pub struct WgpuHost {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    adapter_name: String,
+    backend_name: String,
+    present_layout: wgpu::BindGroupLayout,
+    present_pipeline: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+    state: Mutex<SurfaceState>,
+    window: Option<Arc<Window>>,
+}
+
+fn choose_surface_format(caps: &wgpu::SurfaceCapabilities) -> Option<wgpu::TextureFormat> {
+    const PREFERRED: [wgpu::TextureFormat; 4] = [
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    ];
+    for fmt in PREFERRED {
+        if caps.formats.contains(&fmt) {
+            return Some(fmt);
+        }
+    }
+    caps.formats.first().copied()
+}
+
+impl WgpuHost {
+    fn new_inner(window: Option<Arc<Window>>, allow_surface: bool) -> Option<Self> {
+        let env_backend = std::env::var("WGPU_BACKEND").is_ok();
+        #[cfg(windows)]
+        let desc = {
+            let mut d = wgpu::InstanceDescriptor::from_env_or_default();
+            if !env_backend {
+                // On Windows the DX12 backend has a much smaller driver
+                // footprint than Vulkan (~160MB less working set here).
+                d.backends = wgpu::Backends::DX12;
+            }
+            d
+        };
+        #[cfg(not(windows))]
+        let desc = wgpu::InstanceDescriptor::from_env_or_default();
+        let mut instance = wgpu::Instance::new(&desc);
+        let make_surface = |inst: &wgpu::Instance| match (&window, allow_surface) {
+            (Some(w), true) => match inst.create_surface(w.clone()) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    eprintln!("[wgpu] surface creation failed: {}", e);
+                    None
+                }
+            },
+            _ => None,
+        };
+        let mut surface = make_surface(&instance);
+        let mut adapter = pollster::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: surface.as_ref(),
+                force_fallback_adapter: false,
+            },
+        ))
+        .ok();
+        if adapter.is_none() {
+            adapter = pollster::block_on(instance.request_adapter(
+                &wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: surface.as_ref(),
+                    force_fallback_adapter: true,
+                },
+            ))
+            .ok();
+        }
+        #[cfg(windows)]
+        if adapter.is_none() && !env_backend {
+            let inst2 = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+            let surf2 = make_surface(&inst2);
+            let mut ad = pollster::block_on(inst2.request_adapter(
+                &wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: surf2.as_ref(),
+                    force_fallback_adapter: false,
+                },
+            ))
+            .ok();
+            if ad.is_none() {
+                ad = pollster::block_on(inst2.request_adapter(
+                    &wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::LowPower,
+                        compatible_surface: surf2.as_ref(),
+                        force_fallback_adapter: true,
+                    },
+                ))
+                .ok();
+            }
+            if ad.is_some() {
+                instance = inst2;
+                surface = surf2;
+                adapter = ad;
+            }
+        }
+        let adapter = match adapter {
+            Some(a) => a,
+            None => {
+                eprintln!("[wgpu] no compatible adapter");
+                return None;
+            }
+        };
+        let info = adapter.get_info();
+        let (device, queue) = match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("krkr-wgpu"),
+            ..Default::default()
+        })) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("[wgpu] device request failed: {}", e);
+                return None;
+            }
+        };
+        device.on_uncaptured_error(Arc::new(|err: wgpu::Error| {
+            eprintln!("[wgpu] GPU error: {}", err);
+        }));
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("krkr-present-shader"),
+            source: wgpu::ShaderSource::Wgsl(PRESENT_WGSL.into()),
+        });
+        let present_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("krkr-present-bind-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("krkr-present-pipeline-layout"),
+            bind_group_layouts: &[&present_layout],
+            push_constant_ranges: &[],
+        });
+
+        let mut config = None;
+        if let (Some(surface), Some(win)) = (surface.as_ref(), window.as_ref()) {
+            let caps = surface.get_capabilities(&adapter);
+            let format = choose_surface_format(&caps).unwrap_or(wgpu::TextureFormat::Bgra8Unorm);
+            let size = win.inner_size();
+            let cfg = wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format,
+                width: size.width.max(1),
+                height: size.height.max(1),
+                present_mode: wgpu::PresentMode::AutoVsync,
+                desired_maximum_frame_latency: 2,
+                alpha_mode: caps
+                    .alpha_modes
+                    .first()
+                    .copied()
+                    .unwrap_or(wgpu::CompositeAlphaMode::Auto),
+                view_formats: vec![],
+            };
+            surface.configure(&device, &cfg);
+            config = Some(cfg);
+        }
+        let target_format = config
+            .as_ref()
+            .map(|c| c.format)
+            .unwrap_or(wgpu::TextureFormat::Bgra8Unorm);
+        let present_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("krkr-present-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("krkr-present-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            lod_min_clamp: 0.0,
+            lod_max_clamp: 0.0,
+            compare: None,
+            anisotropy_clamp: 1,
+            border_color: None,
+        });
+        println!(
+            "kirilume: wgpu runtime: {} ({:?}, surface={})",
+            info.name,
+            info.backend,
+            surface.is_some()
+        );
+        Some(WgpuHost {
+            device,
+            queue,
+            adapter_name: info.name,
+            backend_name: format!("{:?}", info.backend),
+            present_layout,
+            present_pipeline,
+            sampler,
+            state: Mutex::new(SurfaceState { surface, config }),
+            window,
+        })
+    }
+
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+    pub fn backend_name(&self) -> &str {
+        &self.backend_name
+    }
+    pub fn has_surface(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .surface
+            .is_some()
+    }
+
+    pub fn create_frame_texture(&self, width: u32, height: u32) -> FrameTexture {
+        let width = width.max(1);
+        let height = height.max(1);
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("krkr-frame"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FRAME_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        FrameTexture {
+            texture,
+            view,
+            width,
+            height,
+        }
+    }
+
+    /// Upload RGBA pixels (top-down) into a frame texture of the same size.
+    pub fn upload_frame(&self, frame: &FrameTexture, width: u32, height: u32, pixels: &[u8]) {
+        if frame.width != width || frame.height != height || width == 0 || height == 0 {
+            return;
+        }
+        let need = (width as usize) * (height as usize) * 4;
+        if pixels.len() < need {
+            return;
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &frame.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pixels[..need],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    /// Present a GPU frame to the OS window (letterboxed, bilinear scaled,
+    /// same layout as the reference window texture compositor). No-op when
+    /// the runtime has no surface (headless/offscreen harness).
+    pub fn present_frame(&self, frame: &FrameTexture) {
+        let Some(win) = &self.window else { return };
+        let sz = win.inner_size();
+        let (bw, bh) = (sz.width, sz.height);
+        if bw == 0 || bh == 0 {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let SurfaceState { surface, config } = &mut *st;
+        let Some(surface) = surface.as_ref() else {
+            return;
+        };
+        if let Some(cfg) = config.as_mut() {
+            if cfg.width != bw || cfg.height != bh {
+                cfg.width = bw;
+                cfg.height = bh;
+                surface.configure(&self.device, cfg);
+            }
+        }
+        let out = match surface.get_current_texture() {
+            Ok(f) => f,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                if let Some(cfg) = config.as_ref() {
+                    surface.configure(&self.device, cfg);
+                }
+                match surface.get_current_texture() {
+                    Ok(f) => f,
+                    Err(_) => return,
+                }
+            }
+            Err(_) => return,
+        };
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("krkr-present-bind"),
+            layout: &self.present_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&frame.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        let view = out
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let win_w = bw as f32;
+        let win_h = bh as f32;
+        let src_w = frame.width as f32;
+        let src_h = frame.height as f32;
+        let scale = (win_w / src_w).min(win_h / src_h);
+        let dest_w = src_w * scale;
+        let dest_h = src_h * scale;
+        let dest_x = (win_w - dest_w) * 0.5;
+        let dest_y = (win_h - dest_h) * 0.5;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("krkr-present-encoder"),
+            });
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("krkr-present-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if dest_w > 0.0 && dest_h > 0.0 {
+                let vp_w = dest_w.min(win_w);
+                let vp_h = dest_h.min(win_h);
+                let vp_x = dest_x.clamp(0.0, (win_w - vp_w).max(0.0));
+                let vp_y = dest_y.clamp(0.0, (win_h - vp_h).max(0.0));
+                rpass.set_viewport(vp_x, vp_y, vp_w, vp_h, 0.0, 1.0);
+                rpass.set_pipeline(&self.present_pipeline);
+                rpass.set_bind_group(0, &bind_group, &[]);
+                rpass.draw(0..3, 0..1);
+            }
+        }
+        self.queue.submit(Some(encoder.finish()));
+        drop(st);
+        out.present();
+    }
+
+    /// Copy a GPU frame back to CPU RGBA (top-down rows).
+    pub fn read_frame(&self, frame: &FrameTexture) -> Option<Vec<u8>> {
+        let w = frame.width;
+        let h = frame.height;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let unpadded = (w * 4) as usize;
+        let padded = (unpadded + 255) & !255;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("krkr-readback"),
+            size: (padded * h as usize) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("krkr-readback-encoder"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &frame.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded as u32),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+        let slice = buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        match rx.recv() {
+            Ok(Ok(())) => {}
+            _ => return None,
+        }
+        let data = slice.get_mapped_range();
+        let mut out = Vec::with_capacity(unpadded * h as usize);
+        for y in 0..h as usize {
+            let row = &data[y * padded..y * padded + unpadded];
+            out.extend_from_slice(row);
+        }
+        drop(data);
+        buffer.unmap();
+        Some(out)
+    }
+}
+
+fn host_slot() -> &'static Mutex<Option<Arc<WgpuHost>>> {
+    static HOST: OnceLock<Mutex<Option<Arc<WgpuHost>>>> = OnceLock::new();
+    HOST.get_or_init(|| Mutex::new(None))
+}
+
+/// True unless the caller explicitly requested the software renderer.
+pub fn gpu_requested() -> bool {
+    !std::env::var("KRKR_RS_RENDER")
+        .map(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            v == "software" || v == "sw" || v == "0" || v == "off"
+        })
+        .unwrap_or(false)
+}
+
+/// Create (or lazily create headless) shared wgpu runtime.
+pub fn ensure() -> Option<Arc<WgpuHost>> {
+    if !gpu_requested() {
+        return None;
+    }
+    let mut guard = host_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(host) = guard.as_ref() {
+        return Some(host.clone());
+    }
+    let host = Arc::new(WgpuHost::new_inner(None, false)?);
+    *guard = Some(host.clone());
+    Some(host)
+}
+
+/// Initialize/upgrade the shared runtime with a window surface when available.
+pub fn init_window(window: Option<Arc<Window>>, allow_surface: bool) -> Option<Arc<WgpuHost>> {
+    if !gpu_requested() {
+        shutdown();
+        return None;
+    }
+    let host = Arc::new(WgpuHost::new_inner(window, allow_surface)?);
+    *host_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(host.clone());
+    Some(host)
+}
+
+pub fn current() -> Option<Arc<WgpuHost>> {
+    host_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub fn shutdown() {
+    crate::render::wgpu_layers::reset_cache();
+    let old = host_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    drop(old);
+}

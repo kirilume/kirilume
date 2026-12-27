@@ -1,0 +1,19 @@
+[package]
+name = "krkr-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rust-native Kirikiri internal plugins (one module per plugin)."
+
+[dependencies]
+tjs2 = { path = "../tjs2" }
+krkr-core = { path = "../krkr-core" }
+emote = { path = "../emote" }
+flate2 = "1"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp"] }
+ab_glyph = "0.2.32"
+ttf-parser = "0.25.1"
+wgpu = { version = "27.0.1", default-features = false, features = ["std", "dx12", "vulkan", "gles", "wgsl", "parking_lot"] }
+tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "png-format"] }
+zip = { version = "2.6.1", default-features = false, features = ["deflate-flate2", "flate2"] }
+tar = { version = "0.4.46", default-features = false }

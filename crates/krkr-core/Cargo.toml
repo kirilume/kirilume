@@ -1,0 +1,30 @@
+[package]
+name = "krkr-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Kirikiri engine core: archive, image, media and runtime (storage, script native classes, rendering, winit loop)."
+
+[dependencies]
+tjs2 = { path = "../tjs2" }
+emote = { path = "../emote" }
+encoding_rs = "0.8.44"
+flate2 = "1"
+png = "0.17"
+jpeg-decoder = "0.3"
+symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "vorbis", "flac", "pcm", "ogg", "wav", "aac", "isomp4"] }
+opus-pure = "0.2.7"
+rust_h264 = "0.6.1"
+libloading = "0.8.9"
+ab_glyph = "0.2.32"
+ttf-parser = "0.25.1"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+softbuffer = "0.4.8"
+winit = "0.30.13"
+wgpu = { version = "27.0.1", default-features = false, features = ["std", "dx12", "vulkan", "gles", "wgsl", "parking_lot"] }
+pollster = "1.0.3"
+cpal = "0.18.2"
+
+# winit needs an Activity glue feature on Android (NativeActivity host).
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { version = "0.30.13", features = ["android-native-activity"] }

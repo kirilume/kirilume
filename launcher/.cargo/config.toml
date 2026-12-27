@@ -1,0 +1,7 @@
+# Launcher-workspace-only cargo config (does not affect the root repo):
+# crates.io direct downloads stall on this network, so use a sparse mirror.
+[source.crates-io]
+replace-with = "aliyun"
+
+[source.aliyun]
+registry = "sparse+https://mirrors.aliyun.com/crates.io-index/"

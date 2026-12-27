@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["kirilume-ui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+# Patched android-activity (vendor/android-activity): lifecycle/native-window
+# callbacks no longer block the Java UI thread until the Rust main loop polls
+# its looper (the engine thread may block inside a game call / host-UI dialog).
+[patch.crates-io]
+android-activity = { path = "vendor/android-activity" }
