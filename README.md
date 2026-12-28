@@ -13,6 +13,7 @@
     <img src="https://img.shields.io/badge/Linux-x64%20AppImage-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux x64 AppImage" />
     <img src="https://img.shields.io/badge/macOS-arm64-000000?style=flat-square&logo=apple&logoColor=white" alt="macOS arm64" />
     <img src="https://img.shields.io/badge/Android-arm64%20APK-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android arm64 APK" />
+    <img src="https://img.shields.io/badge/iOS-arm64%20IPA-000000?style=flat-square&logo=apple&logoColor=white" alt="iOS arm64 IPA" />
     <img src="https://img.shields.io/badge/Web-wasm%20%2B%20OPFS-654FF0?style=flat-square&logo=webassembly&logoColor=white" alt="Web (wasm + OPFS)" />
   </p>
 </div>
@@ -45,6 +46,7 @@ CI 在 PR / push / tag 时构建各平台产物，在 Actions run 的 **Artifact
 | Linux x64 | `kirilume-linux-x64` | `kirilume-linux-x64.AppImage`、`kirilume-linux-x64.tar.gz` |
 | macOS arm64 | `kirilume-macos-arm64` | `kirilume-macos-arm64.tar.gz`（启动器、CLI、`libffmpeg.dylib`） |
 | Android arm64 | `kirilume-android-arm64` | `kirilume-android-arm64.apk` |
+| iOS arm64 | `kirilume-ios-arm64` | `kirilume-ios-arm64.ipa`（ad-hoc 签名，真机需自签安装） |
 
 ### 构建
 
@@ -56,7 +58,7 @@ cd launcher
 cargo build -p kirilume-ui --release                     # 启动器：target/release/kirilume-launcher(.exe)
 ```
 
-Linux 桌面依赖：`pkg-config libasound2-dev libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev`；Android 打包见 [`launcher/README.md`](launcher/README.md#android)。
+Linux 桌面依赖：`pkg-config libasound2-dev libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev`；Android 打包见 [`launcher/README.md`](launcher/README.md#android)，iOS 打包见 [`launcher/README.md`](launcher/README.md#ios)。
 FFmpeg 运行时库不随仓库提交，CI 构建时自动打包；本地可用 `scripts/ci/build-ffmpeg-*.sh` 构建后放到可执行文件旁。
 
 ```bash

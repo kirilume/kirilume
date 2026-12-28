@@ -1174,10 +1174,15 @@ impl LauncherApp {
                                 .size(12.0)
                                 .color(theme::MUTED),
                         );
+                        let hint = if cfg!(target_os = "ios") {
+                            default_scan_path()
+                        } else {
+                            "/storage/emulated/0/Games".to_string()
+                        };
                         ui.add(
                             egui::TextEdit::singleline(&mut self.add_path)
                                 .desired_width(f32::INFINITY)
-                                .hint_text("/storage/emulated/0/Games"),
+                                .hint_text(hint),
                         );
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("深度").size(12.0).color(theme::MUTED));
@@ -1205,6 +1210,20 @@ impl LauncherApp {
                                     }
                                 }
                             });
+                        } else if cfg!(target_os = "ios") {
+                            // Games copied into the app's Documents folder via
+                            // the Files app / Finder (Info.plist file sharing).
+                            let docs = default_scan_path();
+                            if !docs.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .selectable_label(self.add_path == docs, docs.as_str())
+                                        .clicked()
+                                    {
+                                        self.add_path = docs.clone();
+                                    }
+                                });
+                            }
                         }                    });
                     ui.add_space(4.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1456,7 +1475,7 @@ impl LauncherApp {
                     }
                 });
                 ui.add_space(8.0);
-                if cfg!(target_os = "android") {
+                if cfg!(any(target_os = "android", target_os = "ios")) {
                     section(ui, "手机虚拟控件", |ui| {
                         ui.add(
                             egui::Label::new(
@@ -1546,7 +1565,8 @@ impl LauncherApp {
 
     fn draw_game(&mut self, root: &mut egui::Ui) {
         let ctx = root.ctx().clone();
-        let android = cfg!(target_os = "android");
+        // iOS uses the same touch-first (virtual controls + gestures) path.
+        let mobile = cfg!(any(target_os = "android", target_os = "ios"));
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Color32::BLACK).inner_margin(Margin::ZERO))
             .show(root, |ui| {
@@ -1592,7 +1612,7 @@ impl LauncherApp {
                 let blocked = self.host_ui.is_some() || self.block_input_frame;
                 let mut ui_rects: Vec<Rect> = Vec::new();
 
-                if android && !blocked {
+                if mobile && !blocked {
                     // Raw-touch driven overlays: virtual keyboard first, then
                     // the virtual mouse cursor above it (NimbusVN view order).
                     let show_kb = self.vprefs.keyboard_on
@@ -1637,7 +1657,7 @@ impl LauncherApp {
                 }
 
                 // egui overlay UI (toolbar / settings / key picker / layout bar / IME).
-                if android && !blocked {
+                if mobile && !blocked {
                     let mut outcome = VUiOutcome::default();
                     let mut cmds: Vec<EngineCommand> = Vec::new();
                     if self.vprefs.show_toolbar {
@@ -1716,12 +1736,12 @@ impl LauncherApp {
                 }
 
                 if blocked
-                    || (android && (self.vpanel.settings_open || self.vpanel.picking.is_some()))
+                    || (mobile && (self.vpanel.settings_open || self.vpanel.picking.is_some()))
                 {
-                    if android {
+                    if mobile {
                         self.release_game_input(draw_rect, canvas);
                     }
-                } else if android {
+                } else if mobile {
                     self.android_game_input(&ctx, rect, draw_rect, canvas, &ui_rects);
                 } else {
                     self.desktop_game_input(&ctx, draw_rect, canvas);
@@ -2164,7 +2184,7 @@ fn data_dir() -> PathBuf {
             return PathBuf::from(appdata).join("app.kirilume.launcher");
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         if let Ok(home) = std::env::var("HOME") {
             return PathBuf::from(home)
@@ -2179,7 +2199,12 @@ fn data_dir() -> PathBuf {
         }
         return PathBuf::from("/data/local/tmp/kirilume-data");
     }
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ))]
     {
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
             return PathBuf::from(xdg).join("app.kirilume.launcher");
@@ -2197,6 +2222,16 @@ fn default_scan_path() -> String {
     #[cfg(target_os = "android")]
     {
         return "/storage/emulated/0/Games".to_string();
+    }
+    #[cfg(target_os = "ios")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home)
+                .join("Documents")
+                .to_string_lossy()
+                .into_owned();
+        }
+        return String::new();
     }
     #[allow(unreachable_code)]
     String::new()

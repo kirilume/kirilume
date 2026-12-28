@@ -447,6 +447,42 @@ jobs:
           retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
 
   # ---------------------------------------------------------------------------
+  # iOS arm64: launcher app bundle packed as an ad-hoc signed IPA (re-sign with
+  # a developer certificate to install on a device; no Apple account needed in
+  # CI). Ships without the optional dynamic FFmpeg library.
+  # ---------------------------------------------------------------------------
+  ios-arm64:
+    name: iOS IPA (arm64)
+    needs: changes
+    if: needs.changes.outputs.build == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: launcher -> target
+          # Only the main branch writes caches; PR runs restore them read-only.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build iOS app and package IPA
+        run: bash launcher/scripts/build-ios-app.sh kirilume-ios-arm64.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kirilume-ios-arm64
+          path: kirilume-ios-arm64.ipa
+          if-no-files-found: error
+          # IPA is already a zip archive.
+          compression-level: 0
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
+
+  # ---------------------------------------------------------------------------
   # Web wasm: engine web host (OPFS + WebGPU) + launcher (eframe glow).
   # ---------------------------------------------------------------------------
   web-wasm:
@@ -516,7 +552,7 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [changes, ffmpeg-windows, windows-x64, linux-x64, macos-arm64, android-arm64, web-wasm]
+    needs: [changes, ffmpeg-windows, windows-x64, linux-x64, macos-arm64, android-arm64, ios-arm64, web-wasm]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -529,6 +565,7 @@ jobs:
             linux-x64=${{ needs.linux-x64.result }}
             macos-arm64=${{ needs.macos-arm64.result }}
             android-arm64=${{ needs.android-arm64.result }}
+            ios-arm64=${{ needs.ios-arm64.result }}
             web-wasm=${{ needs.web-wasm.result }}
         run: |
           set -euo pipefail
