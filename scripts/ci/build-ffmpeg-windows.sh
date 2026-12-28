@@ -13,6 +13,12 @@
 set -euo pipefail
 
 OUT="${1:-dist/windows/ffmpeg.dll}"
+# The script cd's into the build dir: resolve relative outputs against the
+# caller's cwd first.
+case "$OUT" in
+  /* | [A-Za-z]:*) ;;
+  *) OUT="$(pwd)/$OUT" ;;
+esac
 PREFIX_BIN="${MINGW_PREFIX:-x86_64-w64-mingw32}"
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -10,6 +10,12 @@
 set -euo pipefail
 
 OUT="${1:-dist/android/arm64-v8a/libffmpeg.so}"
+# The script cd's into the build dir: resolve relative outputs against the
+# caller's cwd first.
+case "$OUT" in
+  /* | [A-Za-z]:*) ;;
+  *) OUT="$(pwd)/$OUT" ;;
+esac
 API=26
 ABI="aarch64-linux-android${API}"
 
