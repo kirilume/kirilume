@@ -59,6 +59,9 @@ fn strings_and_coercion() {
     assert_eq!(eval_str("res = \"x\\ny\\t\\\"z\\\"\";"), "x\ny\t\"z\"");
     assert_eq!(eval_str("res = \"hello\".toUpperCase();"), "HELLO");
     assert_eq!(eval_str("res = \"ABC\".toLowerCase();"), "abc");
+    // Reference TJS2 folds ASCII only; full-width Latin letters stay unchanged.
+    assert_eq!(eval_str("res = \"ソフィーティアＡ\".toLowerCase();"), "ソフィーティアＡ");
+    assert_eq!(eval_str("res = \"ソフィーティアａ\".toUpperCase();"), "ソフィーティアａ");
     assert_eq!(eval_str("res = \"abc\".substring(1, 3);"), "bc");
     assert_eq!(eval_str("res = \"abcdef\".substr(2, 3);"), "cde");
     assert_eq!(eval_int("res = \"hello\".length;"), 5);
@@ -1645,4 +1648,41 @@ fn dictionary_context_resolves_global_keyword_and_literals() {
         ),
         23
     );
+}
+
+#[test]
+fn preprocessor_vars_are_per_vm() {
+    // `tTJS::PPValues` belong to one script engine: @set persists across
+    // script compilations in the same VM (Initialize.tjs sets PACKED/DEBUG
+    // before KAGLoadScript compiles the system scripts).
+    let mut vm1 = Vm::new(compile("").expect("compile empty"));
+    vm1.eval_source(
+        "@set(TJS_PP_VM_TEST = 1)\n\
+         var a = 0;\n\
+         @if (TJS_PP_VM_TEST)\n\
+         a = 1;\n\
+         @endif\n",
+    )
+    .expect("vm1 first script");
+    assert!(matches!(vm1.get_global("a"), Value::Integer(1)));
+    vm1.eval_source(
+        "var b = 0;\n\
+         @if (TJS_PP_VM_TEST)\n\
+         b = 1;\n\
+         @endif\n",
+    )
+    .expect("vm1 second script");
+    assert!(matches!(vm1.get_global("b"), Value::Integer(1)));
+
+    // A new VM (relaunching a game in the same process) must start with a
+    // fresh PP table instead of inheriting the previous session's @set.
+    let mut vm2 = Vm::new(compile("").expect("compile empty"));
+    vm2.eval_source(
+        "var a = 0;\n\
+         @if (TJS_PP_VM_TEST)\n\
+         a = 2;\n\
+         @endif\n",
+    )
+    .expect("vm2 script");
+    assert!(matches!(vm2.get_global("a"), Value::Integer(0)));
 }

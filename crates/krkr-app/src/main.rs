@@ -122,8 +122,9 @@ fn run_data_exit(path: &Path) -> ExitCode {
     }
 }
 
-/// No-argument launch (double-click): look for `data.xp3` or `startup.tjs`
-/// next to the executable or in the current working directory.
+/// No-argument launch (double-click): look for the main archive (`data.xp3`
+/// or whichever `*.xp3` holds `startup.tjs`) or a loose `startup.tjs` next
+/// to the executable or in the current working directory.
 fn auto_detect_game() -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -136,10 +137,10 @@ fn auto_detect_game() -> Option<PathBuf> {
             dirs.push(cwd);
         }
     }
+    let vfs = krkr_core::filesystem::NativeVfs::new();
     for dir in &dirs {
-        let xp3 = dir.join("data.xp3");
-        if xp3.is_file() {
-            return Some(xp3);
+        if let Some(main) = krkr_core::filesystem::storage::pick_main_archive(&vfs, dir) {
+            return Some(main);
         }
     }
     for dir in &dirs {

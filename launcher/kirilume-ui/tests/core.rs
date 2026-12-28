@@ -67,9 +67,9 @@ fn detects_xp3_dir_archive_and_loose_project() {
     // Folder with a bogus data.xp3 (not XP3 magic) and no other markers.
     let bogus = root.join("Bogus");
     write_file(&bogus.join("data.xp3"), b"not an archive");
-    // Standalone archive.
+    // Standalone archive (holds startup.tjs, so it can boot on its own).
     let standalone = root.join("loose.xp3");
-    write_xp3(&standalone);
+    write_xp3_with_entries(&standalone, &["startup.tjs"], false);
 
     let mut core = open_core(root);
 
@@ -367,11 +367,47 @@ fn detects_main_archive_containing_startup_when_not_named_data_xp3() {
 }
 
 #[test]
+fn standalone_non_data_xp3_can_be_added_as_launch_target() {
+    let tmp = TempDir::new("standalone-xp3");
+    let root = tmp.path();
+    // Picked archive whose real name is not data.xp3 (e.g. 启动游戏.xp3):
+    // detection goes by the startup.tjs entry, not the file name.
+    let game_dir = root.join("PickedGame");
+    let main = game_dir.join("启动游戏.xp3");
+    write_xp3_with_entries(&main, &["startup.tjs", "first.ks"], true);
+    let hollow = game_dir.join("bgimage.xp3");
+    write_xp3_with_entries(&hollow, &["bg.png"], false);
+    let patch = game_dir.join("patch.xp3");
+    write_xp3_with_entries(&patch, &["startup.tjs"], false);
+
+    let mut core = open_core(root);
+    let report = core.scan_directory(&main, 1, 10).unwrap();
+    assert_eq!(report.added.len(), 1);
+    let game = &report.added[0];
+    assert!(game.path.ends_with("启动游戏.xp3"), "{}", game.path);
+    assert_eq!(game.title, "PickedGame");
+
+    // Resource archives and patch overlays are not accepted as standalone games.
+    let mut other = open_core(&root.join("other"));
+    assert!(other.scan_directory(&hollow, 1, 11).unwrap().added.is_empty());
+    assert!(other.scan_directory(&patch, 1, 12).unwrap().added.is_empty());
+
+    // A stub data.xp3 without startup.tjs does not shadow the real main archive.
+    let stub = root.join("StubData");
+    write_xp3_with_entries(&stub.join("data.xp3"), &["bg.png"], false);
+    write_xp3_with_entries(&stub.join("启动游戏.xp3"), &["startup.tjs"], false);
+    let report = core.scan_directory(&stub, 1, 13).unwrap();
+    assert_eq!(report.added.len(), 1);
+    assert!(report.added[0].path.ends_with("启动游戏.xp3"), "{}", report.added[0].path);
+    assert_eq!(report.added[0].title, "StubData");
+}
+
+#[test]
 fn manual_launch_target_override() {
     let tmp = TempDir::new("target");
     let root = tmp.path();
     let game_dir = root.join("SomeGame");
-    write_xp3(&game_dir.join("data.xp3"));
+    write_xp3_with_entries(&game_dir.join("data.xp3"), &["startup.tjs"], false);
     write_xp3_with_entries(&game_dir.join("启动游戏.xp3"), &["startup.tjs"], false);
     write_xp3_with_entries(&game_dir.join("patch.xp3"), &["startup.tjs"], false);
     write_xp3_with_entries(&game_dir.join("hollow.xp3"), &["bg.png"], false);

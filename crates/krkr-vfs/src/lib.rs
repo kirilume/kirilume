@@ -245,6 +245,14 @@ pub trait Vfs: Send + Sync {
     /// Opens a random-access read source; native impls wrap it in the block
     /// cache when caching is enabled.
     fn open_read(&self, path: &Path) -> io::Result<Arc<dyn ReadAt>>;
+    /// Names of the files directly inside `path` (non-recursive). Optional:
+    /// backends that cannot enumerate directories return an error.
+    fn list_dir(&self, _path: &Path) -> io::Result<Vec<String>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "vfs: list_dir unsupported",
+        ))
+    }
 }
 
 /// Cache budget per archive from `KRKR_FS_CACHE_MB` (0 disables caching).
@@ -315,6 +323,20 @@ impl Vfs for NativeVfs {
         } else {
             Ok(file)
         }
+    }
+    fn list_dir(&self, path: &Path) -> io::Result<Vec<String>> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                out.push(name.to_string());
+            }
+        }
+        out.sort();
+        Ok(out)
     }
 }
 
@@ -518,6 +540,9 @@ impl Vfs for CachedVfs {
     fn open_read(&self, path: &Path) -> io::Result<Arc<dyn ReadAt>> {
         self.inner.open_read(path)
     }
+    fn list_dir(&self, path: &Path) -> io::Result<Vec<String>> {
+        self.inner.list_dir(path)
+    }
 }
 
 /// In-memory VFS: directories are implicit, files live in a map. Used by
@@ -587,6 +612,21 @@ impl Vfs for MemoryVfs {
     fn open_read(&self, path: &Path) -> io::Result<Arc<dyn ReadAt>> {
         let data = self.read(path)?;
         Ok(Arc::new(MemoryReadAt::new(data)))
+    }
+    fn list_dir(&self, path: &Path) -> io::Result<Vec<String>> {
+        let dir = normalize_path(path);
+        let mut out = Vec::new();
+        if let Ok(files) = self.files.lock() {
+            for p in files.keys() {
+                if p.parent() == Some(dir.as_path()) {
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        out.push(name.to_string());
+                    }
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
     }
 }
 

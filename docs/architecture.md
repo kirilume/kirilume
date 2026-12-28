@@ -16,7 +16,7 @@ launcher/kirilume-ui (egui 启动器，独立 workspace)
 
 设计约定：
 
-- `tjs2` 是自包含的脚本运行时，**刻意保持零外部依赖**：词法/语法/编译器/VM/内建类全部自研。
+- `tjs2` 是自包含的脚本运行时：词法/语法/编译器/VM/内建类全部自研。
 - `emote` 同样零依赖（纯安全 Rust）：PSB 读取、几何、物理、渲染数据生成，供引擎与插件共用。
 - 解码库、平台库（winit/wgpu/cpal/softbuffer/symphonia…）只出现在 `krkr-core` 与 `krkr-plugin`。
 

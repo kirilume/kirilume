@@ -1252,10 +1252,11 @@ fn scripts_compile_storage(vm: &mut Vm, _this: ObjId, args: &[Value]) -> Result<
     // Compile to validate the script (bytecode is not serialised; the source
     // is stored so that the output storage exists).
     if is_expression {
-        tjs2::compile_expression(&text, is_result)
+        vm.compile_expression_source(&text, is_result)
             .map_err(|e| TjsThrow::error(e.to_string()))?;
     } else {
-        tjs2::compile(&text).map_err(|e| TjsThrow::error(e.to_string()))?;
+        vm.compile_source(&text)
+            .map_err(|e| TjsThrow::error(e.to_string()))?;
     }
     let source = if is_expression {
         format!("{};", text)

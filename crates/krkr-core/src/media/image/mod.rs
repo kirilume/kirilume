@@ -63,6 +63,74 @@ impl fmt::Display for ImageError {
 
 impl std::error::Error for ImageError {}
 
+/// Placement metadata of a PNG, read from its `oFFs` / `vpAg` / `pHYs` chunks.
+///
+/// Photoshop exports trimmed layer images with `oFFs` (where the layer sits on
+/// the document) and `vpAg` (document size); kirikiri graphic loaders publish
+/// these as the `offs_x` / `offs_y` / `offs_unit` / `vpag_w` / `vpag_h` members
+/// of the load metainfo, and game scripts place expression patches from them
+/// instead of the image origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PngPlacement {
+    pub offs_x: i64,
+    pub offs_y: i64,
+    /// `true` when the offsets are already in pixels.
+    pub unit_pixel: bool,
+    pub vpag_w: Option<i64>,
+    pub vpag_h: Option<i64>,
+}
+
+fn be32(b: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+pub fn png_placement(bytes: &[u8]) -> Option<PngPlacement> {
+    if !bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return None;
+    }
+    let mut offs: Option<(i32, i32, u8)> = None;
+    let mut vpag: Option<(u32, u32)> = None;
+    let mut ppm: Option<(u32, u32)> = None;
+    let mut p = 8usize;
+    while p + 8 <= bytes.len() {
+        let len = be32(bytes, p) as usize;
+        let ty = &bytes[p + 4..p + 8];
+        let start = p + 8;
+        let end = start + len;
+        if end + 4 > bytes.len() {
+            break;
+        }
+        let d = &bytes[start..end];
+        match ty {
+            b"oFFs" if len >= 9 => offs = Some((be32(d, 0) as i32, be32(d, 4) as i32, d[8])),
+            b"vpAg" if len >= 9 => vpag = Some((be32(d, 0), be32(d, 4))),
+            b"pHYs" if len >= 9 && d[8] == 1 => ppm = Some((be32(d, 0), be32(d, 4))),
+            b"IDAT" | b"IEND" => break,
+            _ => {}
+        }
+        p = end + 4;
+    }
+    let (x, y, unit) = offs?;
+    // Micrometre offsets (unit 1) are scaled to pixels through the pHYs density.
+    let (x, y, unit_pixel) = if unit == 1 {
+        match ppm {
+            Some((px, py)) if px > 0 && py > 0 => {
+                ((x as i64 * px as i64) / 1_000_000, (y as i64 * py as i64) / 1_000_000, true)
+            }
+            _ => (x as i64, y as i64, false),
+        }
+    } else {
+        (x as i64, y as i64, unit == 0)
+    };
+    Some(PngPlacement {
+        offs_x: x,
+        offs_y: y,
+        unit_pixel,
+        vpag_w: vpag.map(|v| v.0 as i64),
+        vpag_h: vpag.map(|v| v.1 as i64),
+    })
+}
+
 /// Decoded 8-bit image (province maps / palette indices).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image8 {
@@ -332,5 +400,36 @@ mod tests {
     #[test]
     fn rejects_garbage() {
         assert_eq!(decode_image(b"not an image").unwrap_err(), ImageError::UnsupportedFormat);
+    }
+
+    #[test]
+    fn reads_png_placement_chunks() {
+        fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            v.extend_from_slice(kind);
+            v.extend_from_slice(data);
+            v.extend_from_slice(&[0, 0, 0, 0]); // crc: the scanner does not verify it
+            v
+        }
+        let mut bytes = TINY_PNG[..8].to_vec();
+        bytes.extend_from_slice(&chunk(b"IHDR", &TINY_PNG[16..29]));
+        let mut offs = Vec::new();
+        offs.extend_from_slice(&478i32.to_be_bytes());
+        offs.extend_from_slice(&162i32.to_be_bytes());
+        offs.push(0);
+        bytes.extend_from_slice(&chunk(b"oFFs", &offs));
+        let mut vpag = Vec::new();
+        vpag.extend_from_slice(&1920u32.to_be_bytes());
+        vpag.extend_from_slice(&1080u32.to_be_bytes());
+        vpag.push(0);
+        bytes.extend_from_slice(&chunk(b"vpAg", &vpag));
+        bytes.extend_from_slice(&TINY_PNG[33..]);
+
+        let pl = png_placement(&bytes).expect("oFFs should be reported");
+        assert_eq!((pl.offs_x, pl.offs_y), (478, 162));
+        assert_eq!((pl.vpag_w, pl.vpag_h), (Some(1920), Some(1080)));
+        assert!(pl.unit_pixel);
+        assert!(png_placement(TINY_PNG).is_none());
     }
 }

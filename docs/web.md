@@ -24,6 +24,7 @@
 - `Cargo.toml`：`softbuffer / pollster / cpal / libloading` 只挂在非 wasm 目标；wasm 下不编译 `main::app`（winit 主循环）、`render::gpu_present`、`media::ffmpeg_backend`，`audio_engine` 退化为无输出的混音器（voice 仍按时间推进）；`winit / wgpu` 在 wasm 下可用（wgpu `webgpu` 特性 + `fragile-send-sync-non-atomic-wasm`）
 - `util`：`Instant` 用 JS `performance.now()`，`unix_now()` 用 `Date.now()`（`std::time` 在 wasm32-unknown-unknown 会 panic），`log_line`/`sleep_ms` 走 JS 日志/空操作
 - 启动流程抽到 `main::boot`（`boot_vm_with_vfs` 可注入任意 `Vfs`；`patch.tjs` / `AfterStartup.tjs` 也走 Vfs）
+- 目录启动自动定位主归档：优先 `data.xp3`，否则经 `Vfs::list_dir`（wasm 下是 JS `opfs_list_dir`）在目录里找包含 `startup.tjs` 的非 patch `*.xp3`（`main.xp3`、`启动游戏.xp3` 等），主包不再限定叫 data.xp3
 - **wgpu / WebGPU**：`render::wgpu_ctx` 与 `render::wgpu_layers` 在 wasm 下照常编译。适配器/设备创建改成 `new_inner_async`（native 用 `pollster::block_on` 包装成同步 `new_inner`，wasm 走 `init_global_async`）；帧读回拆成 `read_frame_async`（native 仍是 `mpsc + device.poll`，wasm 是 `map_async` 回调唤醒 `Waker` 的 future）；`window` / `layer_core` 增加 `gpu_capture_async` → `capture_window_views_async` 异步捕获链，`EmbeddedGame::render_rgba_async` 在有 wgpu host 时优先异步 GPU 捕获；WGSL 遵循 WebGPU 统一控制流规则（`textureSample` 提前到分支外）
 - `krkr-plugin`：DrawDeviceD2D（tiny-skia 软渲染）完整支持 wasm；DrawDeviceD3D 在 wasm 下使用真实 wgpu 路径，`gpu_capture_async` 走 `d3d_gpu_capture_async`（WebGPU 异步回读）；脚本同步接口 `capture(layer, index >= 5000000)` 在 wasm 上回退软件合成
 
@@ -53,7 +54,7 @@ CI 的 `web-wasm` job 会自动完成以上构建并上传 `kirilume-web-wasm` �
 
 ```bash
 # 引擎跑真实（散包）游戏：把游戏目录喂给服务器，Worker 会先把它种进 OPFS
-node crates/krkr-web/web/serve.mjs --port 8138 --game-dir C:/D/kag3-krkrsdl2/data
+node crates/krkr-web/web/serve.mjs --port 8138 --game-dir /path/to/your_game
 # 打开 http://127.0.0.1:8138/ —— canvas 显示游戏画面，日志面板有 KAG 启动信息与 WebGPU 状态
 
 # 启动器 wasm
