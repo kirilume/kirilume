@@ -1,5 +1,7 @@
 /target
 *.log
 .DS_Store
+# Local FFmpeg runtime libraries (built by scripts/ci/build-ffmpeg-*.sh)
+/vendor/ffmpeg/
 # The root .gitignore ignores every Cargo.lock; this app pins its own.
 !Cargo.lock

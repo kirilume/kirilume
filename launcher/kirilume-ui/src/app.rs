@@ -107,6 +107,12 @@ pub struct LauncherApp {
     touch_gesture: TouchGesture,
     /// Session-relative clock for gesture timestamps.
     session_clock: Instant,
+    /// Android: shared-storage read permission state (always granted off Android).
+    file_access: bool,
+    /// Android: last time the permission state was polled (throttles JNI checks).
+    file_access_checked: Option<Instant>,
+    /// Android: whether the system grant UI was already opened automatically.
+    file_access_prompted: bool,
 }
 
 pub struct SelfTest {
@@ -151,6 +157,9 @@ impl LauncherApp {
             touch_claims: TouchClaims::new(),
             touch_gesture: TouchGesture::new(),
             session_clock: Instant::now(),
+            file_access: crate::file_access_granted(),
+            file_access_checked: None,
+            file_access_prompted: false,
             selftest: std::env::var("KIRILUME_SELFTEST")
                 .ok()
                 .filter(|v| !v.trim().is_empty())
@@ -370,11 +379,95 @@ impl eframe::App for LauncherApp {
         self.selftest_step(&ctx);
         if self.running.is_some() {
             self.draw_game(ui);
-        } else {
+        } else if self.ensure_file_access(&ctx) {
             self.draw_shell(ui);
+        } else {
+            self.draw_file_access_gate(ui, &ctx);
         }
         self.block_input_frame = false;
         self.draw_toasts(&ctx);
+    }
+}
+
+// ---------- file access (Android) ----------
+
+impl LauncherApp {
+    /// Keep the Android shared-storage permission state fresh. Returns `true`
+    /// when the launcher may scan/launch games (always true off Android or
+    /// once granted).
+    fn ensure_file_access(&mut self, ctx: &egui::Context) -> bool {
+        if self.file_access {
+            return true;
+        }
+        let due = self
+            .file_access_checked
+            .map_or(true, |t| t.elapsed() >= Duration::from_millis(400));
+        if due {
+            self.file_access_checked = Some(Instant::now());
+            if crate::file_access_granted() {
+                self.file_access = true;
+                self.file_access_checked = None;
+                self.refresh();
+                self.toast(ToastKind::Success, "已获得文件访问权限");
+                return true;
+            }
+        }
+        // First launch without the permission: open the system grant screen
+        // directly instead of making the user find the button.
+        if !self.file_access_prompted {
+            self.file_access_prompted = true;
+            crate::request_file_access();
+        }
+        // Returning from the system settings screen must re-check promptly.
+        ctx.request_repaint_after(Duration::from_millis(400));
+        false
+    }
+
+    fn draw_file_access_gate(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(Margin::symmetric(24, 24)),
+            )
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space((ui.available_height() * 0.18).clamp(24.0, 220.0));
+                    ui.label(
+                        RichText::new("需要文件访问权限")
+                            .size(22.0)
+                            .strong()
+                            .color(theme::TEXT),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(
+                            "Kirilume 需要读取共享存储中的游戏文件（如 /storage/emulated/0 下的 XP3 或解包目录），否则无法扫描和启动游戏。",
+                        )
+                        .size(13.0)
+                        .color(theme::MUTED),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("在系统界面中允许「访问所有文件 / 存储」后返回，应用会自动继续。")
+                            .size(13.0)
+                            .color(theme::MUTED),
+                    );
+                    ui.add_space(16.0);
+                    if ui.add(theme::primary_button("授予文件访问权限")).clicked() {
+                        self.file_access_checked = None;
+                        self.file_access_prompted = true;
+                        crate::request_file_access();
+                        ctx.request_repaint();
+                    }
+                    ui.add_space(6.0);
+                    if ui.add(theme::ghost_button("已授权，重新检测")).clicked() {
+                        self.file_access_checked = None;
+                        self.file_access_prompted = true;
+                        ctx.request_repaint();
+                    }
+                });
+            });
     }
 }
 

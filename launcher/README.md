@@ -118,6 +118,10 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 adb shell appops set app.kirilume.launcher MANAGE_EXTERNAL_STORAGE allow
 ```
 
+- **文件访问权限**：首次启动自动请求共享存储读取权限（Android 11+ 打开本应用的「所有文件
+  访问」设置页，Android 8–10 弹 `READ_EXTERNAL_STORAGE` 运行时权限框）；未授权时启动器停在
+  引导页（可再次发起授权 / 重新检测），授权返回后自动进入游戏库。上面的 `adb shell appops`
+  仅用于脚本化安装时跳过手动授权
 - **数据目录**：`<内部存储>/files/kirilume-data/`（`launcher.json` + `covers/` +
   `vinput.json` 虚拟控件偏好）
 - **横屏游戏**：启动游戏时通过 JNI 调 `setRequestedOrientation(SENSOR_LANDSCAPE)` 把

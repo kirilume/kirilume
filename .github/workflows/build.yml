@@ -1,0 +1,162 @@
+name: Build
+
+# PRs and pushes build all release artifacts; the APK/exe bundles include a
+# self-contained FFmpeg 6.1 (libffmpeg.so / ffmpeg.dll) built in CI.
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Windows x64: cross-compile the single-file ffmpeg.dll (mingw-w64 + nasm).
+  # ---------------------------------------------------------------------------
+  ffmpeg-windows:
+    name: FFmpeg DLL (Windows x64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MinGW cross toolchain and nasm
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 nasm make
+
+      - name: Build ffmpeg.dll
+        run: bash scripts/ci/build-ffmpeg-windows.sh dist/ffmpeg.dll
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-windows-x64
+          path: dist/ffmpeg.dll
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Windows x64: launcher exe + CLI exe, both with ffmpeg.dll next to them.
+  # ---------------------------------------------------------------------------
+  windows-x64:
+    name: Windows exe
+    needs: ffmpeg-windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            launcher -> target
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-windows-x64
+          path: ffmpeg-dll
+
+      - name: Stage ffmpeg.dll where build.rs looks for it
+        shell: bash
+        run: |
+          # krkr-app/build.rs: <workspace>/ffmpeg.dll
+          # kirilume-ui/build.rs: <launcher>/vendor/ffmpeg/ffmpeg.dll
+          cp ffmpeg-dll/ffmpeg.dll ffmpeg.dll
+          mkdir -p launcher/vendor/ffmpeg
+          cp ffmpeg-dll/ffmpeg.dll launcher/vendor/ffmpeg/ffmpeg.dll
+
+      - name: Build launcher (release)
+        run: cargo build --release -p kirilume-ui --manifest-path launcher/Cargo.toml
+
+      - name: Build CLI (release)
+        run: cargo build --release -p krkr-app
+
+      - name: Verify ffmpeg.dll was copied next to both binaries
+        shell: bash
+        run: |
+          test -f launcher/target/release/ffmpeg.dll
+          test -f target/release/ffmpeg.dll
+          ls -la launcher/target/release/kirilume-launcher.exe target/release/kirilume.exe
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp launcher/target/release/kirilume-launcher.exe dist/
+          cp target/release/kirilume.exe dist/
+          cp ffmpeg-dll/ffmpeg.dll dist/
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kirilume-windows-x64
+          path: dist/*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Android arm64: single-file libffmpeg.so + launcher cdylib + release APK.
+  # ---------------------------------------------------------------------------
+  android-arm64:
+    name: Android APK (arm64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: launcher -> target
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK platform, build-tools and NDK
+        run: |
+          sdkmanager "platforms;android-36" "build-tools;34.0.0" "platform-tools" "ndk;28.0.13004108"
+
+      - name: Build ffmpeg (arm64 libffmpeg.so)
+        run: bash scripts/ci/build-ffmpeg-android.sh launcher/vendor/ffmpeg/arm64-v8a/libffmpeg.so
+
+      - name: Build launcher cdylib and sync jniLibs
+        run: node launcher/scripts/build-android-lib.mjs
+
+      - name: Build release APK
+        working-directory: launcher/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon \
+            -x lintVitalAnalyzeRelease -x lintVitalReportRelease -x lintVitalRelease
+
+      - name: Sign APK (debug keystore)
+        run: |
+          set -euo pipefail
+          bt="$ANDROID_HOME/build-tools/34.0.0"
+          ks="$RUNNER_TEMP/debug.keystore"
+          keytool -genkeypair -keystore "$ks" -storepass android -keypass android \
+            -alias androiddebugkey -dname "CN=Android Debug,O=Android,C=US" \
+            -keyalg RSA -keysize 2048 -validity 10000
+          "$bt/apksigner" sign --ks "$ks" --ks-pass pass:android --key-pass pass:android \
+            --out kirilume-android-arm64.apk \
+            launcher/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          "$bt/apksigner" verify --print-certs kirilume-android-arm64.apk | head -n 3
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kirilume-android-arm64
+          path: kirilume-android-arm64.apk
+          if-no-files-found: error

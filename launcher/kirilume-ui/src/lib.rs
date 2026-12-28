@@ -115,6 +115,175 @@ pub fn set_game_orientation(landscape: bool) {
 #[cfg(not(target_os = "android"))]
 pub fn set_game_orientation(_landscape: bool) {}
 
+#[cfg(target_os = "android")]
+const READ_EXTERNAL_STORAGE: &str = "android.permission.READ_EXTERNAL_STORAGE";
+#[cfg(target_os = "android")]
+const REQUEST_PERMISSIONS_CODE: i32 = 0x4b52;
+/// `applicationId` from `android/app/build.gradle.kts`.
+#[cfg(target_os = "android")]
+const ANDROID_APP_PACKAGE: &str = "app.kirilume.launcher";
+
+/// Whether the launcher may read files from shared/external storage (the
+/// game folders). Always `true` off Android.
+///
+/// Android 11+ (API 30) reads arbitrary folders through "All files access"
+/// (`MANAGE_EXTERNAL_STORAGE`); older releases use the `READ_EXTERNAL_STORAGE`
+/// runtime permission.
+#[cfg(target_os = "android")]
+pub fn file_access_granted() -> bool {
+    use std::sync::atomic::Ordering;
+
+    use jni::objects::JObject;
+
+    let vm_ptr = ANDROID_VM.load(Ordering::Acquire);
+    let activity_ptr = ANDROID_ACTIVITY.load(Ordering::Acquire);
+    if vm_ptr == 0 || activity_ptr == 0 {
+        return false;
+    }
+    // SAFETY: both pointers were captured from the live `AndroidApp` in
+    // `android_main`; the JVM outlives the process.
+    let vm = unsafe { jni::JavaVM::from_raw(vm_ptr as usize as *mut _) };
+    let granted = vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+        if android_activity::AndroidApp::sdk_version() >= 30 {
+            let res = env
+                .call_static_method(
+                    jni::jni_str!("android/os/Environment"),
+                    jni::jni_str!("isExternalStorageManager"),
+                    jni::jni_sig!("()Z"),
+                    &[],
+                )
+                .and_then(|val| val.z())?;
+            Ok(res)
+        } else {
+            let raw = activity_ptr as jni::sys::jobject;
+            // SAFETY: unowned JNI global reference to the running Activity.
+            let activity = unsafe { env.as_cast_raw::<JObject>(&raw)? };
+            let perm = env.new_string(READ_EXTERNAL_STORAGE)?;
+            let res = env
+                .call_method(
+                    &activity,
+                    jni::jni_str!("checkSelfPermission"),
+                    jni::jni_sig!("(Ljava/lang/String;)I"),
+                    &[jni::JValue::Object(&perm)],
+                )
+                .and_then(|val| val.i())?;
+            // PackageManager.PERMISSION_GRANTED == 0.
+            Ok(res == 0)
+        }
+    });
+    granted.unwrap_or(false)
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn file_access_granted() -> bool {
+    true
+}
+
+#[cfg(target_os = "android")]
+fn open_all_files_access_settings(
+    env: &mut jni::Env<'_>,
+    activity: &jni::objects::JObject<'_>,
+    action: &str,
+    package_uri: Option<&str>,
+) -> jni::errors::Result<()> {
+    let action_j = env.new_string(action)?;
+    let intent = env.new_object(
+        jni::jni_str!("android/content/Intent"),
+        jni::jni_sig!("(Ljava/lang/String;)V"),
+        &[jni::JValue::Object(&action_j)],
+    )?;
+    if let Some(uri_str) = package_uri {
+        let uri_j = env.new_string(uri_str)?;
+        let uri = env
+            .call_static_method(
+                jni::jni_str!("android/net/Uri"),
+                jni::jni_str!("parse"),
+                jni::jni_sig!("(Ljava/lang/String;)Landroid/net/Uri;"),
+                &[jni::JValue::Object(&uri_j)],
+            )?
+            .l()?;
+        env.call_method(
+            &intent,
+            jni::jni_str!("setData"),
+            jni::jni_sig!("(Landroid/net/Uri;)Landroid/content/Intent;"),
+            &[jni::JValue::Object(&uri)],
+        )?;
+    }
+    env.call_method(
+        activity,
+        jni::jni_str!("startActivity"),
+        jni::jni_sig!("(Landroid/content/Intent;)V"),
+        &[jni::JValue::Object(&intent)],
+    )?;
+    Ok(())
+}
+
+/// Open the system UI that grants shared-storage access: on Android 11+ the
+/// per-app "All files access" settings screen (falling back to the global
+/// list when the OEM lacks it), on Android 8–10 the runtime permission
+/// dialog. No-op off Android; callers poll [`file_access_granted`] to observe
+/// the user's answer.
+#[cfg(target_os = "android")]
+pub fn request_file_access() {
+    use std::sync::atomic::Ordering;
+
+    use jni::objects::{JObject, JObjectArray, JString};
+
+    let vm_ptr = ANDROID_VM.load(Ordering::Acquire);
+    let activity_ptr = ANDROID_ACTIVITY.load(Ordering::Acquire);
+    if vm_ptr == 0 || activity_ptr == 0 {
+        return;
+    }
+    // SAFETY: both pointers were captured from the live `AndroidApp` in
+    // `android_main`; the JVM outlives the process.
+    let vm = unsafe { jni::JavaVM::from_raw(vm_ptr as usize as *mut _) };
+    let res = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let raw = activity_ptr as jni::sys::jobject;
+        // SAFETY: unowned JNI global reference to the running Activity.
+        let activity = unsafe { env.as_cast_raw::<JObject>(&raw)? };
+        if android_activity::AndroidApp::sdk_version() >= 30 {
+            // Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION
+            let app_uri = format!("package:{ANDROID_APP_PACKAGE}");
+            if open_all_files_access_settings(
+                env,
+                &activity,
+                "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION",
+                Some(&app_uri),
+            )
+            .is_err()
+            {
+                // Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION
+                open_all_files_access_settings(
+                    env,
+                    &activity,
+                    "android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION",
+                    None,
+                )?;
+            }
+            Ok(())
+        } else {
+            let perm = env.new_string(READ_EXTERNAL_STORAGE)?;
+            let perms = JObjectArray::<JString>::new(env, 1, &perm)?;
+            env.call_method(
+                &activity,
+                jni::jni_str!("requestPermissions"),
+                jni::jni_sig!("([Ljava/lang/String;I)V"),
+                &[
+                    jni::JValue::Object(perms.as_ref()),
+                    jni::JValue::Int(REQUEST_PERMISSIONS_CODE),
+                ],
+            )?;
+            Ok(())
+        }
+    });
+    if let Err(e) = res {
+        eprintln!("kirilume: request_file_access failed: {e:?}");
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn request_file_access() {}
+
 /// Run the launcher UI on the current thread (desktop entry).
 #[cfg(not(target_os = "android"))]
 pub fn run() {
