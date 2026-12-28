@@ -45,7 +45,7 @@ impl tjs2::NativeState for CsvParserState {
 /// terminator) to `line`; returns `false` at EOF when nothing was read.
 fn add_next_line(text: &[char], pos: &mut usize, line: &mut Vec<char>) -> bool {
     let mut l = 0usize;
-    let mut c_is_eof = true;
+    let mut c_is_eof;
     loop {
         let Some(&c) = text.get(*pos) else {
             c_is_eof = true;
@@ -199,7 +199,7 @@ fn set_storage_input(
     utf8: bool,
 ) -> Result<(), TjsThrow> {
     let text = load_text(vm, name, utf8)?;
-    let mut st = vm.native_state_mut::<CsvParserState>(this)?;
+    let st = vm.native_state_mut::<CsvParserState>(this)?;
     st.text = Some(text.chars().collect());
     st.pos = 0;
     st.line_no = 0;
@@ -211,7 +211,7 @@ fn csv_noop(_vm: &mut Vm, _this: ObjId, _args: &[Value]) -> Result<Value, TjsThr
 }
 
 fn csv_finalize(vm: &mut Vm, this: ObjId) {
-    if let Ok(mut st) = vm.native_state_mut::<CsvParserState>(this) {
+    if let Ok(st) = vm.native_state_mut::<CsvParserState>(this) {
         st.text = None;
         st.target = None;
         st.pos = 0;
@@ -219,7 +219,7 @@ fn csv_finalize(vm: &mut Vm, this: ObjId) {
 }
 
 fn csv_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
-    let mut st = vm.native_state_mut::<CsvParserState>(this)?;
+    let st = vm.native_state_mut::<CsvParserState>(this)?;
     st.target = None;
     st.separator = ',';
     st.newline = "\r\n".to_string();
@@ -241,7 +241,7 @@ fn csv_init(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow>
         return Err(TjsThrow::error("too few arguments"));
     }
     let text = tjs2::ops::to_string(&args[0]);
-    let mut st = vm.native_state_mut::<CsvParserState>(this)?;
+    let st = vm.native_state_mut::<CsvParserState>(this)?;
     st.text = Some(text.chars().collect());
     st.pos = 0;
     st.line_no = 0;
@@ -310,7 +310,7 @@ fn parse_current(vm: &mut Vm, this: ObjId) -> Result<(), TjsThrow> {
             vec![columns, Value::Integer(line_no)],
         )?;
     }
-    let mut st = vm.native_state_mut::<CsvParserState>(this)?;
+    let st = vm.native_state_mut::<CsvParserState>(this)?;
     st.text = None;
     st.pos = 0;
     Ok(())
@@ -320,7 +320,7 @@ fn csv_parse(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow
     if let Some(a0) = args.first() {
         // `parse(text, ...)`: first argument is the CSV text itself.
         let text = tjs2::ops::to_string(a0);
-        let mut st = vm.native_state_mut::<CsvParserState>(this)?;
+        let st = vm.native_state_mut::<CsvParserState>(this)?;
         st.text = Some(text.chars().collect());
         st.pos = 0;
         st.line_no = 0;

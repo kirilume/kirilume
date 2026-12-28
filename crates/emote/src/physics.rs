@@ -252,9 +252,6 @@ impl PhysicsSimulation {
         self.windRandom ^= self.windRandom << 5;
         (self.windRandom & 0x7fffff) as f64 / 8388608.0
     }
-    fn random_wind(&mut self) -> f64 {
-        self.randomWind()
-    }
 
     pub fn advanceWind(&mut self) {
         if !self.wind {

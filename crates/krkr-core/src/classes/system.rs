@@ -526,7 +526,7 @@ fn sys_set_title(vm: &mut Vm, _this: ObjId, val: Value) -> Result<(), TjsThrow> 
         hb.main_window
     };
     if let Some(w) = win {
-        if let Ok(mut ws) = vm.native_state_mut::<crate::classes::window::WindowState>(w) {
+        if let Ok(ws) = vm.native_state_mut::<crate::classes::window::WindowState>(w) {
             ws.caption = s;
         }
     }
@@ -652,9 +652,6 @@ fn sys_const64(_vm: &mut Vm, _this: ObjId) -> Result<Value, TjsThrow> {
 }
 fn sys_const32(_vm: &mut Vm, _this: ObjId) -> Result<Value, TjsThrow> {
     Ok(Value::Integer(32))
-}
-fn sys_const_zero(_vm: &mut Vm, _this: ObjId) -> Result<Value, TjsThrow> {
-    Ok(Value::Integer(0))
 }
 /// `TVPGetSupportTouchDevice`: the reference reports mouse + mouse wheel only
 /// (`tdMouse | tdMouseWheel` = 0x300) on desktop builds.
@@ -819,10 +816,6 @@ fn dbg_get_last_log(vm: &mut Vm, _this: ObjId, args: &[Value]) -> Result<Value, 
         String::new()
     };
     Ok(Value::string(content))
-}
-
-fn dbg_noop(_vm: &mut Vm, _this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
-    Ok(Value::Void)
 }
 
 fn dbg_get_console(vm: &mut Vm, _this: ObjId) -> Result<Value, TjsThrow> {
@@ -1132,10 +1125,6 @@ fn st_search_cd(_vm: &mut Vm, _this: ObjId, args: &[Value]) -> Result<Value, Tjs
         return Err(TjsThrow::error("too few arguments"));
     }
     Ok(Value::string(""))
-}
-
-fn st_noop(_vm: &mut Vm, _this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
-    Ok(Value::Void)
 }
 
 native_class! {

@@ -117,7 +117,7 @@ fn layer_light(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThr
         let v = ((i as f32 - 128.0) * c + brightness as f32) as i32;
         *slot = v.clamp(0, 255) as u8;
     }
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     if st.image_width <= 0 || st.image_height <= 0 {
         return Err(TjsThrow::error("not drawable layer type"));
     }
@@ -139,7 +139,6 @@ fn layer_light(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThr
         }
     }
     st.touch_image();
-    drop(st);
     mark_modified(vm);
     Ok(Value::Void)
 }
@@ -157,7 +156,7 @@ fn layer_colorize(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tjs
     let a0 = (256.0 * blend) as i32;
     let a1 = 256 - a0;
     let full = blend > 0.999;
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     if st.image_width <= 0 || st.image_height <= 0 {
         return Err(TjsThrow::error("not drawable layer type"));
     }
@@ -191,7 +190,6 @@ fn layer_colorize(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tjs
         }
     }
     st.touch_image();
-    drop(st);
     mark_modified(vm);
     Ok(Value::Void)
 }
@@ -282,7 +280,7 @@ fn layer_modulate(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tjs
     let hue = args.first().map(tjs2::ops::to_integer).unwrap_or(0) as f64 / 360.0;
     let sat = args.get(1).map(tjs2::ops::to_integer).unwrap_or(0) as f64 / 100.0;
     let lum = args.get(2).map(tjs2::ops::to_integer).unwrap_or(0) as f64 / 100.0;
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     if st.image_width <= 0 || st.image_height <= 0 {
         return Err(TjsThrow::error("not drawable layer type"));
     }
@@ -309,14 +307,13 @@ fn layer_modulate(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tjs
         }
     }
     st.touch_image();
-    drop(st);
     mark_modified(vm);
     Ok(Value::Void)
 }
 
 fn layer_noise(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let level = args.first().map(tjs2::ops::to_integer).unwrap_or(0) as f32;
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     if st.image_width <= 0 || st.image_height <= 0 {
         return Err(TjsThrow::error("not drawable layer type"));
     }
@@ -341,7 +338,6 @@ fn layer_noise(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThr
         }
     }
     st.touch_image();
-    drop(st);
     mark_modified(vm);
     Ok(Value::Void)
 }
@@ -351,7 +347,7 @@ fn layer_generate_white_noise(
     this: ObjId,
     _args: &[Value],
 ) -> Result<Value, TjsThrow> {
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     if st.image_width <= 0 || st.image_height <= 0 {
         return Err(TjsThrow::error("not drawable layer type"));
     }
@@ -375,7 +371,6 @@ fn layer_generate_white_noise(
         }
     }
     st.touch_image();
-    drop(st);
     mark_modified(vm);
     Ok(Value::Void)
 }

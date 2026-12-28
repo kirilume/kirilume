@@ -14,14 +14,14 @@ use krkr_core::classes::layer_core::{
     composite_root_layer_rgba, composite_window_video_overlays, window_root_layers, LayerState,
 };
 use krkr_core::classes::window::{
-    register_window_draw_device_ops, WindowDrawDeviceOps, WindowState,
+    register_window_draw_device_ops, WindowDrawDeviceOps,
 };
-use krkr_core::main::host::{arg_bool, arg_f64, arg_i64, arg_str, host_handle};
+use krkr_core::main::host::{arg_f64, arg_i64, arg_str, host_handle};
 use krkr_core::render::mesh::{self, MeshParams, MeshTarget, MeshTexture, MeshVertex};
 use emote::math::{emote_translate, Matrix4};
 use krkr_core::main::{PluginContext, PluginDef};
 use tjs2::{
-    native_class, NativeClassDef, NativeMemberDef, NativeMemberKind, ObjId, TjsThrow, Value, Vm,
+    native_class, NativeMemberDef, NativeMemberKind, ObjId, TjsThrow, Value, Vm,
 };
 
 mod gpu;
@@ -250,7 +250,7 @@ fn d3d_set_height(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> 
 fn d3d_set_size(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let w = arg_i64(args, 0);
     let h = arg_i64(args, 1);
-    let mut st = vm.native_state_mut::<D3DDeviceState>(this)?;
+    let st = vm.native_state_mut::<D3DDeviceState>(this)?;
     st.width = w;
     st.height = h;
     Ok(Value::Void)
@@ -272,7 +272,7 @@ fn d3d_get_layer_manager_index(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThr
 }
 fn d3d_set_layer_manager_index(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let i = tjs2::ops::to_integer(&val);
-    let mut st = vm.native_state_mut::<D3DDeviceState>(this)?;
+    let st = vm.native_state_mut::<D3DDeviceState>(this)?;
     if i >= 0 {
         st.layer_manager_index = i;
     }
@@ -303,7 +303,7 @@ fn d3d_get_trans_state(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 }
 fn d3d_set_trans_state(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let v = tjs2::ops::to_real(&val);
-    let mut st = vm.native_state_mut::<D3DDeviceState>(this)?;
+    let st = vm.native_state_mut::<D3DDeviceState>(this)?;
     st.trans_state = v;
     if st.transition_active {
         st.transition_progress = (1.0 - v).clamp(0.0, 1.0);
@@ -368,8 +368,8 @@ fn d3d_get_module(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tjs
 }
 
 fn d3d_update(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
-    let diff = arg_f64(args, 0);
-    let mut st = vm.native_state_mut::<D3DDeviceState>(this)?;
+    let _diff = arg_f64(args, 0);
+    let st = vm.native_state_mut::<D3DDeviceState>(this)?;
     if st.transition_active {
         st.transition_progress = (1.0 - st.trans_state).clamp(0.0, 1.0);
     }
@@ -450,7 +450,7 @@ fn assign_capture_to_layer(
     h: usize,
     px: &[u8],
 ) -> Result<(), TjsThrow> {
-    let mut st = vm.native_state_mut::<LayerState>(layer_id)?;
+    let st = vm.native_state_mut::<LayerState>(layer_id)?;
     st.width = w as i64;
     st.height = h as i64;
     st.resize_image(w as i64, h as i64);
@@ -476,7 +476,7 @@ fn d3d_device_start_transition(
     if gpu::gpu_enabled() {
         if let Some(win) = win {
             if gpu::d3d_gpu_snapshot_prev(vm, win, this) {
-                let mut st = vm.native_state_mut::<D3DDeviceState>(this)?;
+                let st = vm.native_state_mut::<D3DDeviceState>(this)?;
                 st.prev_frame = None;
                 st.transition_active = true;
                 st.transition_progress = 0.0;
@@ -489,7 +489,7 @@ fn d3d_device_start_transition(
     if let Some(win) = win {
         let _ = compose_frame(vm, win, this, &mut prev, w, h, false, true);
     }
-    let mut st = vm.native_state_mut::<D3DDeviceState>(this)?;
+    let st = vm.native_state_mut::<D3DDeviceState>(this)?;
     st.prev_frame = Some(prev);
     st.transition_active = true;
     st.transition_progress = 0.0;
@@ -502,7 +502,7 @@ fn d3d_device_stop_transition(
     this: ObjId,
     _args: &[Value],
 ) -> Result<Value, TjsThrow> {
-    let mut st = vm.native_state_mut::<D3DDeviceState>(this)?;
+    let st = vm.native_state_mut::<D3DDeviceState>(this)?;
     if st.transition_active {
         st.transition_active = false;
         st.transition_progress = 1.0;
@@ -527,7 +527,7 @@ fn d3d_device_set_screen_rect(
     let y = arg_i64(args, 1);
     let w = arg_i64(args, 2);
     let h = arg_i64(args, 3);
-    let mut st = vm.native_state_mut::<D3DDeviceState>(this)?;
+    let st = vm.native_state_mut::<D3DDeviceState>(this)?;
     st.screen_x = x;
     st.screen_y = y;
     st.screen_w = w;
@@ -542,7 +542,7 @@ fn d3d_device_set_primary_size(
 ) -> Result<Value, TjsThrow> {
     let w = arg_i64(args, 0);
     let h = arg_i64(args, 1);
-    let mut st = vm.native_state_mut::<D3DDeviceState>(this)?;
+    let st = vm.native_state_mut::<D3DDeviceState>(this)?;
     st.width = w;
     st.height = h;
     st.prev_frame = None;
@@ -555,7 +555,7 @@ fn d3d_device_set_primary_size(
 fn d3d_device_set_offset(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let x = arg_i64(args, 0);
     let y = arg_i64(args, 1);
-    let mut st = vm.native_state_mut::<D3DDeviceState>(this)?;
+    let st = vm.native_state_mut::<D3DDeviceState>(this)?;
     st.offset_x = x;
     st.offset_y = y;
     Ok(Value::Void)
@@ -665,7 +665,7 @@ fn d3d_ops_matches(vm: &Vm, id: ObjId) -> bool {
 }
 
 fn d3d_attach_window(vm: &mut Vm, dev: ObjId, win: ObjId, attach: bool) {
-    if let Ok(mut st) = vm.native_state_mut::<D3DDeviceState>(dev) {
+    if let Ok(st) = vm.native_state_mut::<D3DDeviceState>(dev) {
         if attach {
             if !st.windows.contains(&win) {
                 st.windows.push(win);
@@ -705,7 +705,7 @@ fn drive_layers_on_update(vm: &mut Vm, dev: ObjId, diff: Option<f64>) -> Result<
         if let Some(so) = script {
             let _ = vm.call_method(Value::Object(so), "onUpdate", vec![Value::Real(d)]);
         }
-        if let Ok(mut st) = vm.native_state_mut::<D3DLayerState>(lid) {
+        if let Ok(st) = vm.native_state_mut::<D3DLayerState>(lid) {
             st.updated = true;
         }
     }
@@ -1096,12 +1096,12 @@ fn d3d_layer_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value
         .and_then(|v| v.as_object())
         .filter(|id| vm.native_state::<D3DDeviceState>(*id).is_ok());
     {
-        let mut st = vm.native_state_mut::<D3DLayerState>(this)?;
+        let st = vm.native_state_mut::<D3DLayerState>(this)?;
         st.device = dev;
         st.script_object = Some(this);
     }
     if let Some(dev) = dev {
-        if let Ok(mut dst) = vm.native_state_mut::<D3DDeviceState>(dev) {
+        if let Ok(dst) = vm.native_state_mut::<D3DDeviceState>(dev) {
             if !dst.layers.contains(&this) {
                 dst.layers.push(this);
             }
@@ -1116,12 +1116,12 @@ fn d3d_layer_finalize(vm: &mut Vm, this: ObjId) {
         .ok()
         .and_then(|st| st.device);
     if let Some(dev) = dev {
-        if let Ok(mut dst) = vm.native_state_mut::<D3DDeviceState>(dev) {
+        if let Ok(dst) = vm.native_state_mut::<D3DDeviceState>(dev) {
             dst.layers.retain(|l| *l != this);
         }
     }
     let (pictures, emote_players) = match vm.native_state_mut::<D3DLayerState>(this) {
-        Ok(mut st) => {
+        Ok(st) => {
             st.device = None;
             st.script_object = None;
             (
@@ -1132,7 +1132,7 @@ fn d3d_layer_finalize(vm: &mut Vm, this: ObjId) {
         Err(_) => (Vec::new(), Vec::new()),
     };
     for pid in pictures {
-        if let Ok(mut pst) = vm.native_state_mut::<D3DPictureState>(pid) {
+        if let Ok(pst) = vm.native_state_mut::<D3DPictureState>(pid) {
             pst.layer = None;
         }
     }
@@ -1142,7 +1142,7 @@ fn d3d_layer_finalize(vm: &mut Vm, this: ObjId) {
 }
 
 fn dl_set_matrix(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
-    let mut st = vm.native_state_mut::<D3DLayerState>(this)?;
+    let st = vm.native_state_mut::<D3DLayerState>(this)?;
     for i in 0..16 {
         st.matrix[i] = arg_f64(args, i) as f32;
     }
@@ -1223,7 +1223,7 @@ fn d3d_image_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value
     Ok(Value::Void)
 }
 fn d3d_image_finalize(vm: &mut Vm, this: ObjId) {
-    if let Ok(mut st) = vm.native_state_mut::<D3DImageState>(this) {
+    if let Ok(st) = vm.native_state_mut::<D3DImageState>(this) {
         st.pixels.clear();
         st.width = 0;
         st.height = 0;
@@ -1252,8 +1252,7 @@ fn d3d_image_load(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tjs
             pixels[dp..dp + row_bytes].copy_from_slice(&src.pixels[sp..sp + row_bytes]);
         }
     }
-    drop(src);
-    let mut st = vm.native_state_mut::<D3DImageState>(this)?;
+    let st = vm.native_state_mut::<D3DImageState>(this)?;
     st.width = w;
     st.height = h;
     st.pixels = pixels;
@@ -1303,12 +1302,12 @@ fn d3d_picture_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Val
         .and_then(|v| v.as_object())
         .filter(|id| vm.native_state::<D3DImageState>(*id).is_ok());
     {
-        let mut st = vm.native_state_mut::<D3DPictureState>(this)?;
+        let st = vm.native_state_mut::<D3DPictureState>(this)?;
         st.layer = layer_id;
         st.image = image_id;
     }
     if let Some(lid) = layer_id {
-        if let Ok(mut lst) = vm.native_state_mut::<D3DLayerState>(lid) {
+        if let Ok(lst) = vm.native_state_mut::<D3DLayerState>(lid) {
             if !lst.pictures.contains(&this) {
                 lst.pictures.push(this);
             }
@@ -1324,11 +1323,11 @@ fn d3d_picture_finalize(vm: &mut Vm, this: ObjId) {
         .ok()
         .and_then(|st| st.layer);
     if let Some(lid) = layer {
-        if let Ok(mut lst) = vm.native_state_mut::<D3DLayerState>(lid) {
+        if let Ok(lst) = vm.native_state_mut::<D3DLayerState>(lid) {
             lst.pictures.retain(|p| *p != this);
         }
     }
-    if let Ok(mut st) = vm.native_state_mut::<D3DPictureState>(this) {
+    if let Ok(st) = vm.native_state_mut::<D3DPictureState>(this) {
         st.layer = None;
         st.image = None;
     }
@@ -1345,7 +1344,7 @@ fn d3d_picture_assign_range(
     let sh = arg_i64(args, 3);
     let dx = arg_i64(args, 4);
     let dy = arg_i64(args, 5);
-    let mut st = vm.native_state_mut::<D3DPictureState>(this)?;
+    let st = vm.native_state_mut::<D3DPictureState>(this)?;
     st.src_x = sx;
     st.src_y = sy;
     st.src_w = sw;
@@ -1357,7 +1356,7 @@ fn d3d_picture_assign_range(
 fn d3d_picture_set_coord(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let x = arg_f64(args, 0);
     let y = arg_f64(args, 1);
-    let mut st = vm.native_state_mut::<D3DPictureState>(this)?;
+    let st = vm.native_state_mut::<D3DPictureState>(this)?;
     st.coord_x = x;
     st.coord_y = y;
     Ok(Value::Void)
@@ -1544,7 +1543,7 @@ fn d3d_emote_resolve_layer(vm: &Vm, v: &Value) -> Option<ObjId> {
 
 fn d3d_emote_attach_layer(vm: &mut Vm, layer: Option<ObjId>, id: ObjId) {
     if let Some(l) = layer {
-        if let Ok(mut lst) = vm.native_state_mut::<D3DLayerState>(l) {
+        if let Ok(lst) = vm.native_state_mut::<D3DLayerState>(l) {
             if !lst.emote_players.contains(&id) {
                 lst.emote_players.push(id);
             }
@@ -1562,7 +1561,7 @@ fn d3d_emote_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value
     let rm = crate::emoteplayer::new_internal_emote_rm(vm)?;
     let core = crate::emoteplayer::new_internal_emote_player(vm, rm)?;
     {
-        let mut st = vm.native_state_mut::<D3DEmotePlayerState>(this)?;
+        let st = vm.native_state_mut::<D3DEmotePlayerState>(this)?;
         st.layer = layer;
         st.device = device;
         st.rm = Some(rm);
@@ -1637,7 +1636,7 @@ fn d3d_emote_load(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tjs
             vec![Value::string(""), Value::Integer(0)],
         );
     }
-    if let Ok(mut st) = vm.native_state_mut::<D3DEmotePlayerState>(this) {
+    if let Ok(st) = vm.native_state_mut::<D3DEmotePlayerState>(this) {
         st.animating = true;
     }
     Ok(Value::Void)
@@ -1676,7 +1675,7 @@ fn d3d_emote_progress(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value,
             .get_prop_value(&Value::Object(core), "animating")
             .map(|v| tjs2::ops::truthy(&v))
             .unwrap_or(false);
-        if let Ok(mut st) = vm.native_state_mut::<D3DEmotePlayerState>(this) {
+        if let Ok(st) = vm.native_state_mut::<D3DEmotePlayerState>(this) {
             st.animating = animating;
         }
     }
@@ -2065,7 +2064,7 @@ fn d3d_emote_clone(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tj
         }
         let _ = vm.call_method(Value::Object(dst), "unserialize", vec![state]);
     }
-    if let Ok(mut st) = vm.native_state_mut::<D3DEmotePlayerState>(new_id) {
+    if let Ok(st) = vm.native_state_mut::<D3DEmotePlayerState>(new_id) {
         st.show = show;
         st.smoothing = smoothing;
         st.mesh_division_ratio = ratio;
@@ -2083,11 +2082,11 @@ fn d3d_emote_finalize(vm: &mut Vm, this: ObjId) {
         .ok()
         .and_then(|s| s.layer);
     if let Some(l) = layer {
-        if let Ok(mut lst) = vm.native_state_mut::<D3DLayerState>(l) {
+        if let Ok(lst) = vm.native_state_mut::<D3DLayerState>(l) {
             lst.emote_players.retain(|p| *p != this);
         }
     }
-    if let Ok(mut st) = vm.native_state_mut::<D3DEmotePlayerState>(this) {
+    if let Ok(st) = vm.native_state_mut::<D3DEmotePlayerState>(this) {
         st.layer = None;
         st.device = None;
         st.rm = None;
@@ -2255,7 +2254,7 @@ fn draw_d3d_emote_player(
     if let Ok(Some(hit)) =
         crate::emoteplayer::d3d_emote_draw_direct(vm, core, out, w, h, transform)
     {
-        if let Ok(mut st) = vm.native_state_mut::<D3DEmotePlayerState>(eid) {
+        if let Ok(st) = vm.native_state_mut::<D3DEmotePlayerState>(eid) {
             st.hit = Some(hit);
             st.animating = hit.animating;
         }

@@ -162,7 +162,7 @@ fn layer_stitch_wrapped_copy(
         buf
     };
 
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     let pitch = st.image_width.max(0) as usize * 4;
     if st.pixels.len() < pitch * st.image_height.max(0) as usize {
         return Err(TjsThrow::error("not drawable layer type"));
@@ -191,7 +191,6 @@ fn layer_stitch_wrapped_copy(
         }
     }
     st.touch_image();
-    drop(st);
     mark_render(vm);
     Ok(Value::Void)
 }

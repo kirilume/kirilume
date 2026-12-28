@@ -659,7 +659,7 @@ impl EmoteFile {
             let mut h = 0.0;
             let mut ox = 0.0;
             let mut oy = 0.0;
-            let mut get = |k: &str, out: &mut f64| {
+            let get = |k: &str, out: &mut f64| {
                 if let Some(o) = psb.object_member(off, k) {
                     if let Some(d) = psb.read_double(o) {
                         *out = d;
@@ -686,7 +686,7 @@ impl EmoteFile {
         }
         if let Some(off) = psb.object_member(root, "stereovisionProfile") {
             if kind_is_objects(&psb, off) {
-                let mut get = |k: &str, out: &mut f64| {
+                let get = |k: &str, out: &mut f64| {
                     if let Some(o) = psb.object_member(off, k) {
                         if let Some(d) = psb.read_double(o) {
                             *out = d;
@@ -851,7 +851,7 @@ impl EmoteFile {
                 }
             }
             if let Some(pm) = psb.object_member(o, "pixelMarker") {
-                let mut get = |k: &str, out: &mut f64| {
+                let get = |k: &str, out: &mut f64| {
                     if let Some(p) = psb.object_member(pm, k) {
                         if let Some(d) = psb.read_double(p) {
                             *out = d;
@@ -906,7 +906,7 @@ impl EmoteFile {
                             c.label = s;
                         }
                     }
-                    let mut get = |k: &str, out: &mut f64| {
+                    let get = |k: &str, out: &mut f64| {
                         if let Some(o) = psb.object_member(it, k) {
                             if let Some(d) = psb.read_double(o) {
                                 *out = d;
@@ -919,7 +919,7 @@ impl EmoteFile {
                     get("blinkFrameCount", &mut c.blink_frame_count);
                     get("blinkIntervalMin", &mut c.blink_interval_min);
                     get("blinkIntervalMax", &mut c.blink_interval_max);
-                    let mut flag = |k: &str, out: &mut bool| {
+                    let flag = |k: &str, out: &mut bool| {
                         if let Some(o) = psb.object_member(it, k) {
                             let mut v = 1i64;
                             if let Some(x) = psb.read_int(o) {
@@ -941,7 +941,7 @@ impl EmoteFile {
                         continue;
                     }
                     let mut c = EyebrowControl::default();
-                    let mut get = |k: &str, out: &mut f64| {
+                    let get = |k: &str, out: &mut f64| {
                         if let Some(o) = psb.object_member(it, k) {
                             if let Some(d) = psb.read_double(o) {
                                 *out = d;
@@ -1301,7 +1301,7 @@ impl EmoteFile {
         let list_of = |key: &str| -> Option<Vec<u32>> {
             psb.object_member(off, key).and_then(|o| psb.list_items(o))
         };
-        let mut tmp;
+        let tmp;
         if let Some(list) = list_of("layer") {
             for it in list {
                 let idx = self.motions[mi].nodes.len();
@@ -1849,15 +1849,13 @@ impl EmoteFile {
         get("ox", &mut out.ox);
         get("oy", &mut out.oy);
         if let Some(v) = psb.object_member(c, "opa") {
-            let mut raw = 1.0;
             if let Some(d) = psb.read_double(v) {
-                raw = d;
-                out.opa_raw = raw;
+                out.opa_raw = d;
                 out.has_opa = true;
-                out.opa = if self.spec != SpecKind::Krkr && raw > 1.0 {
-                    raw / 255.0
+                out.opa = if self.spec != SpecKind::Krkr && d > 1.0 {
+                    d / 255.0
                 } else {
-                    raw
+                    d
                 };
             }
         }
@@ -2828,7 +2826,7 @@ pub fn decrypt_psb_with_seed(raw: &mut [u8], seed: u32) {
     }
     let mut cipher = PsbCipher::default();
     cipher.init(seed);
-    let mut h = hdr;
+    let h = hdr;
     if h.is_encrypted() && h.header_length() > raw.len() as u32 {
         cipher.xor_bytes(&mut h.offset_encrypt.to_le_bytes());
         cipher.xor_bytes(&mut h.offset_names.to_le_bytes());

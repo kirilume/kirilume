@@ -5,13 +5,13 @@ use tjs2::{native_class, ObjId, TjsThrow, Value, Vm};
 
 use crate::classes::font::{new_font_instance, FontState};
 use crate::classes::layer_core::{
-    abs_origin, blur_tree, layer_state, node_enabled, node_focusable, node_visible,
-    notify_enabled_changes, root_of, search_first_focusable, set_focus_to, snapshot_enabled,
+    abs_origin, blur_tree, node_enabled, node_focusable, node_visible,
+    notify_enabled_changes, root_of, set_focus_to, snapshot_enabled,
 };
 use crate::classes::layer_methods::*;
 use crate::classes::layer_methods::{get_next_focusable, get_prev_focusable};
 use crate::classes::window::WindowState;
-use crate::main::host::{arg, arg_i64, arg_str, host_handle};
+use crate::main::host::host_handle;
 
 pub use crate::classes::layer_core::{
     composite_window, layer_at, poll_transitions, to_layer_coords, LayerState, LayerTransition,
@@ -46,17 +46,17 @@ fn layer_finalize(vm: &mut Vm, this: ObjId) {
             .map(|ws| ws.focused_layer == Some(this))
             .unwrap_or(false);
         if still_focused {
-            if let Ok(mut ws) = vm.native_state_mut::<WindowState>(w) {
+            if let Ok(ws) = vm.native_state_mut::<WindowState>(w) {
                 ws.focused_layer = None;
             }
         }
     }
     if let Some(pid) = parent {
-        if let Ok(mut pst) = vm.native_state_mut::<LayerState>(pid) {
+        if let Ok(pst) = vm.native_state_mut::<LayerState>(pid) {
             pst.children.retain(|x| *x != this);
         }
     } else if let Some(w) = window {
-        if let Ok(mut ws) = vm.native_state_mut::<WindowState>(w) {
+        if let Ok(ws) = vm.native_state_mut::<WindowState>(w) {
             ws.root_layers.retain(|x| *x != this);
             if ws.primary_layer == Some(this) {
                 ws.primary_layer = None;
@@ -64,13 +64,13 @@ fn layer_finalize(vm: &mut Vm, this: ObjId) {
         }
     }
     for cid in children {
-        if let Ok(mut cst) = vm.native_state_mut::<LayerState>(cid) {
+        if let Ok(cst) = vm.native_state_mut::<LayerState>(cid) {
             if cst.parent == Some(this) {
                 cst.parent = None;
             }
         }
     }
-    if let Ok(mut st) = vm.native_state_mut::<LayerState>(this) {
+    if let Ok(st) = vm.native_state_mut::<LayerState>(this) {
         st.children.clear();
         st.parent = None;
         st.visible = false;
@@ -118,7 +118,7 @@ pub fn layer_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value
     if let Some(pid) = parent {
         crate::classes::layer_core::add_child_end(vm, pid, this);
     } else if let Some(w) = win {
-        if let Ok(mut ws) = vm.native_state_mut::<WindowState>(w) {
+        if let Ok(ws) = vm.native_state_mut::<WindowState>(w) {
             // Multiple top-level roots (reference extra LayerManagers, e.g.
             // ZoomView) keep the first root as the window's primary layer.
             if ws.primary_layer.is_none() {
@@ -173,18 +173,18 @@ fn layer_set_parent(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow
         }
     }
     if let Some(op) = oldp {
-        if let Ok(mut pst) = vm.native_state_mut::<LayerState>(op) {
+        if let Ok(pst) = vm.native_state_mut::<LayerState>(op) {
             pst.children.retain(|x| *x != this);
         }
     } else if let Some(w) = win {
-        if let Ok(mut ws) = vm.native_state_mut::<WindowState>(w) {
+        if let Ok(ws) = vm.native_state_mut::<WindowState>(w) {
             ws.root_layers.retain(|x| *x != this);
         }
     }
     if let Some(np) = newp {
         crate::classes::layer_core::add_child_end(vm, np, this);
     } else if let Some(w) = win {
-        if let Ok(mut ws) = vm.native_state_mut::<WindowState>(w) {
+        if let Ok(ws) = vm.native_state_mut::<WindowState>(w) {
             ws.root_layers.push(this);
         }
     }
@@ -194,7 +194,6 @@ fn layer_set_parent(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow
     st.is_primary = newp.is_none();
     st.window = new_win;
     st.action_owner = new_win;
-    drop(st);
     mark_render(vm);
     Ok(())
 }
@@ -225,18 +224,17 @@ fn layer_set_order(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow>
     let pid = vm.native_state::<LayerState>(this)?.parent.unwrap();
     if vm.native_state::<LayerState>(this)?.parent.is_some() {
         // disable absolute mode on parent
-        if let Ok(mut pst) = vm.native_state_mut::<LayerState>(pid) {
+        if let Ok(pst) = vm.native_state_mut::<LayerState>(pid) {
             pst.absolute_order_mode = false;
         }
     }
-    let mut pst = vm.native_state_mut::<LayerState>(pid)?;
+    let pst = vm.native_state_mut::<LayerState>(pid)?;
     if let Some(pos) = pst.children.iter().position(|x| *x == this) {
         pst.children.remove(pos);
     }
     let len = pst.children.len() as i64;
     let idx = idx.clamp(0, len) as usize;
     pst.children.insert(idx, this);
-    drop(pst);
     mark_render(vm);
     Ok(())
 }
@@ -266,11 +264,11 @@ fn layer_set_absolute(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThr
         };
         if !mode {
             {
-                let mut pst = vm.native_state_mut::<LayerState>(pid)?;
+                let pst = vm.native_state_mut::<LayerState>(pid)?;
                 pst.absolute_order_mode = true;
             }
             for (i, c) in kids.iter().enumerate() {
-                if let Ok(mut cs) = vm.native_state_mut::<LayerState>(*c) {
+                if let Ok(cs) = vm.native_state_mut::<LayerState>(*c) {
                     cs.absolute_order_index = i as i64;
                 }
             }
@@ -295,7 +293,7 @@ fn layer_set_absolute(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThr
         let last = kids.len().saturating_sub(1) as i64;
         let to = to.clamp(0, last.max(0)) as usize;
         if from != to {
-            let mut pst = vm.native_state_mut::<LayerState>(pid)?;
+            let pst = vm.native_state_mut::<LayerState>(pid)?;
             let c = pst.children.remove(from);
             let to = to.min(pst.children.len());
             pst.children.insert(to, c);
@@ -312,7 +310,7 @@ fn layer_get_absolute_order_mode(vm: &mut Vm, this: ObjId) -> Result<Value, TjsT
 
 fn layer_set_absolute_order_mode(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let b = tjs2::ops::truthy(&val);
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     if st.absolute_order_mode != b {
         st.absolute_order_mode = b;
         if b {
@@ -321,9 +319,8 @@ fn layer_set_absolute_order_mode(vm: &mut Vm, this: ObjId, val: Value) -> Result
             for (i, c) in kids.iter().enumerate() {
                 updates.push((*c, i as i64));
             }
-            drop(st);
             for (c, i) in updates {
-                if let Ok(mut cs) = vm.native_state_mut::<LayerState>(c) {
+                if let Ok(cs) = vm.native_state_mut::<LayerState>(c) {
                     cs.absolute_order_index = i;
                 }
             }
@@ -406,17 +403,15 @@ macro_rules! layer_i64_prop {
 
 layer_i64_prop!(layer_get_left, layer_set_left, left);
 layer_i64_prop!(layer_get_top, layer_set_top, top);
-layer_i64_prop!(layer_get_opacity_placeholder, layer_set_opacity_placeholder, code);
 
 fn layer_get_width(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
     Ok(Value::Integer(vm.native_state::<LayerState>(this)?.width))
 }
 fn layer_set_width(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let w = tjs2::ops::to_integer(&val).max(0);
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     let h = st.height;
     st.apply_set_size(w, h);
-    drop(st);
     mark_render(vm);
     Ok(())
 }
@@ -425,10 +420,9 @@ fn layer_get_height(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 }
 fn layer_set_height(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let h = tjs2::ops::to_integer(&val).max(0);
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     let w = st.width;
     st.apply_set_size(w, h);
-    drop(st);
     mark_render(vm);
     Ok(())
 }
@@ -438,7 +432,7 @@ fn layer_get_image_left(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 }
 fn layer_set_image_left(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let v = tjs2::ops::to_integer(&val);
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     if st.image_width <= 0 || st.image_height <= 0 {
         return Err(TjsThrow::error("not drawable layer type"));
     }
@@ -446,7 +440,6 @@ fn layer_set_image_left(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsT
         return Err(TjsThrow::error("invalid image position"));
     }
     st.image_left = v;
-    drop(st);
     mark_render(vm);
     Ok(())
 }
@@ -455,7 +448,7 @@ fn layer_get_image_top(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 }
 fn layer_set_image_top(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let v = tjs2::ops::to_integer(&val);
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     if st.image_width <= 0 || st.image_height <= 0 {
         return Err(TjsThrow::error("not drawable layer type"));
     }
@@ -463,7 +456,6 @@ fn layer_set_image_top(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsTh
         return Err(TjsThrow::error("invalid image position"));
     }
     st.image_top = v;
-    drop(st);
     mark_render(vm);
     Ok(())
 }
@@ -472,7 +464,7 @@ fn layer_get_image_width(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 }
 fn layer_set_image_width(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let w = tjs2::ops::to_integer(&val).max(0);
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     if st.image_width <= 0 || st.image_height <= 0 {
         return Err(TjsThrow::error("not drawable layer type"));
     }
@@ -489,7 +481,6 @@ fn layer_set_image_width(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), Tjs
     let h = st.image_height;
     st.apply_image_size(w, h);
     st.touch_image();
-    drop(st);
     mark_render(vm);
     Ok(())
 }
@@ -498,7 +489,7 @@ fn layer_get_image_height(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 }
 fn layer_set_image_height(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let h = tjs2::ops::to_integer(&val).max(0);
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     if st.image_width <= 0 || st.image_height <= 0 {
         return Err(TjsThrow::error("not drawable layer type"));
     }
@@ -515,7 +506,6 @@ fn layer_set_image_height(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), Tj
     let w = st.image_width;
     st.apply_image_size(w, h);
     st.touch_image();
-    drop(st);
     mark_render(vm);
     Ok(())
 }
@@ -551,7 +541,7 @@ fn layer_get_clip_left(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 }
 fn layer_set_clip_left(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let left = tjs2::ops::to_integer(&val);
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     let (l, top, right, bottom) = st.clip_bounds();
     st.set_clip_rect(left, top, right - l, bottom - top);
     Ok(())
@@ -561,7 +551,7 @@ fn layer_get_clip_top(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 }
 fn layer_set_clip_top(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let top = tjs2::ops::to_integer(&val);
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     let (left, t, right, bottom) = st.clip_bounds();
     st.set_clip_rect(left, top, right - left, bottom - t);
     Ok(())
@@ -572,7 +562,7 @@ fn layer_get_clip_width(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 }
 fn layer_set_clip_width(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let width = tjs2::ops::to_integer(&val);
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     let (left, top, _, bottom) = st.clip_bounds();
     st.set_clip_rect(left, top, width, bottom - top);
     Ok(())
@@ -583,7 +573,7 @@ fn layer_get_clip_height(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 }
 fn layer_set_clip_height(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let height = tjs2::ops::to_integer(&val);
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     let (left, top, right, _) = st.clip_bounds();
     st.set_clip_rect(left, top, right - left, height);
     Ok(())
@@ -673,7 +663,7 @@ fn layer_get_hint(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 fn layer_set_hint(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let s = tjs2::ops::to_string(&val);
     {
-        let mut st = vm.native_state_mut::<LayerState>(this)?;
+        let st = vm.native_state_mut::<LayerState>(this)?;
         st.hint = s;
         st.show_parent_hint = false;
         st.ignore_hint_sensing = false;
@@ -836,7 +826,7 @@ fn layer_get_font(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
     if let Some(h) = host_handle(vm) {
         let face = h.borrow().default_face.clone();
         if let Some(face) = face {
-            if let Ok(mut fst) = vm.native_state_mut::<FontState>(f) {
+            if let Ok(fst) = vm.native_state_mut::<FontState>(f) {
                 if fst.face.is_empty() {
                     fst.face = face;
                 }
@@ -867,7 +857,7 @@ fn layer_get_has_image(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 }
 fn layer_set_has_image(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let b = tjs2::ops::truthy(&val);
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     if b {
         if st.image_width <= 0 || st.image_height <= 0 {
             let w = st.width.max(1);
@@ -886,7 +876,6 @@ fn layer_set_has_image(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsTh
         st.province.clear();
     }
     st.touch_image();
-    drop(st);
     mark_render(vm);
     Ok(())
 }

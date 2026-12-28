@@ -633,6 +633,9 @@ mod win32 {
         lprivate: u32,
     }
     #[link(name = "user32")]
+    // main::app declares the same user32 entry points with its own Msg type;
+    // both signatures are layout-identical, so the clash is intentional.
+    #[allow(clashing_extern_declarations)]
     extern "system" {
         fn ScreenToClient(hwnd: isize, lp_point: *mut Point) -> i32;
         fn GetClientRect(hwnd: isize, lp_rect: *mut Rect) -> i32;

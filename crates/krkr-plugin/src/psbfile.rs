@@ -7,7 +7,6 @@
 use std::rc::Rc;
 
 use krkr_core::filesystem::psbfile::PsbFileData;
-use krkr_core::main::host::host_handle;
 use krkr_core::main::{PluginContext, PluginDef};
 use tjs2::{native_class, ObjId, TjsThrow, Value, Vm};
 
@@ -34,7 +33,7 @@ impl tjs2::NativeState for PsbFileState {
 }
 
 fn set_loaded(vm: &mut Vm, this: ObjId, data: PsbFileData) {
-    if let Ok(mut st) = vm.native_state_mut::<PsbFileState>(this) {
+    if let Ok(st) = vm.native_state_mut::<PsbFileState>(this) {
         st.file = Some(Rc::new(data));
         st.root = None;
     }
@@ -100,7 +99,7 @@ fn psbfile_get_root(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
         }
     }
     let value = file.root_value(vm);
-    if let Ok(mut st) = vm.native_state_mut::<PsbFileState>(this) {
+    if let Ok(st) = vm.native_state_mut::<PsbFileState>(this) {
         st.root = Some(value.clone());
     }
     Ok(value)

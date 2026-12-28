@@ -409,13 +409,13 @@ pub fn add_child_end(vm: &mut Vm, parent: ObjId, child: ObjId) {
         });
         (pst.absolute_order_mode, prev, pst.children.len() + 1)
     };
-    if let Ok(mut pst) = vm.native_state_mut::<LayerState>(parent) {
+    if let Ok(pst) = vm.native_state_mut::<LayerState>(parent) {
         pst.children.push(child);
     }
     if mode {
         if new_len >= 2 {
             if let Some(la) = prev_last_abs {
-                if let Ok(mut cs) = vm.native_state_mut::<LayerState>(child) {
+                if let Ok(cs) = vm.native_state_mut::<LayerState>(child) {
                     cs.absolute_order_index = la + 1;
                 }
             }
@@ -720,7 +720,7 @@ pub fn set_focus_to(
                 }
             }
             vm.native_state_mut::<WindowState>(win)?.focused_layer = Some(l);
-            if let Ok(mut ls) = vm.native_state_mut::<LayerState>(l) {
+            if let Ok(ls) = vm.native_state_mut::<LayerState>(l) {
                 ls.focused = true;
             }
             let result = (|| -> Result<(), TjsThrow> {
@@ -756,7 +756,7 @@ pub fn set_focus_to(
             }
             vm.native_state_mut::<WindowState>(win)?.focus_change_lock = true;
             if let Some(p) = prev {
-                if let Ok(mut ps) = vm.native_state_mut::<LayerState>(p) {
+                if let Ok(ps) = vm.native_state_mut::<LayerState>(p) {
                     ps.focused = false;
                 }
             }
@@ -783,7 +783,7 @@ pub fn set_focus_to(
         }
         vm.native_state_mut::<WindowState>(win)?.focus_change_lock = true;
         if let Some(p) = prev {
-            if let Ok(mut ps) = vm.native_state_mut::<LayerState>(p) {
+            if let Ok(ps) = vm.native_state_mut::<LayerState>(p) {
                 ps.focused = false;
             }
         }
@@ -999,7 +999,7 @@ fn hit_test_node(
     if !base_hit {
         return (false, None);
     }
-    if let Ok(mut st) = vm.native_state_mut::<LayerState>(id) {
+    if let Ok(st) = vm.native_state_mut::<LayerState>(id) {
         st.hit_test_work = true;
     }
     if let Err(e) = vm.call_method(
@@ -1978,7 +1978,7 @@ pub fn layers_before_completion(vm: &mut Vm, win: ObjId) {
         if !should {
             continue;
         }
-        if let Ok(mut st) = vm.native_state_mut::<LayerState>(id) {
+        if let Ok(st) = vm.native_state_mut::<LayerState>(id) {
             st.call_on_paint = false;
         }
         if let Err(e) = vm.call_method(Value::Object(id), "onPaint", Vec::new()) {
@@ -2164,59 +2164,6 @@ pub fn render_active_frame(vm: &mut Vm) -> (u32, u32, Vec<u8>) {
 // Transitions
 // ---------------------------------------------------------------------------
 
-fn remove_from_parent(vm: &mut Vm, id: ObjId) -> Option<usize> {
-    let (parent, window) = {
-        let st = vm.native_state::<LayerState>(id).ok()?;
-        (st.parent, st.window)
-    };
-    if let Some(pid) = parent {
-        if let Ok(mut pst) = vm.native_state_mut::<LayerState>(pid) {
-            if let Some(i) = pst.children.iter().position(|x| *x == id) {
-                pst.children.remove(i);
-                return Some(i);
-            }
-        }
-    } else if let Some(wid) = window {
-        if let Ok(mut ws) = vm.native_state_mut::<WindowState>(wid) {
-            if let Some(i) = ws.root_layers.iter().position(|x| *x == id) {
-                ws.root_layers.remove(i);
-                return Some(i);
-            }
-        }
-    }
-    None
-}
-
-fn attach_to_parent(
-    vm: &mut Vm,
-    id: ObjId,
-    parent: Option<ObjId>,
-    window: Option<ObjId>,
-    index: Option<usize>,
-) {
-    if let Some(pid) = parent {
-        if let Ok(mut pst) = vm.native_state_mut::<LayerState>(pid) {
-            let idx = index.unwrap_or(pst.children.len()).min(pst.children.len());
-            pst.children.insert(idx, id);
-        }
-        if let Ok(mut st) = vm.native_state_mut::<LayerState>(id) {
-            st.parent = Some(pid);
-            st.is_primary = false;
-        }
-    } else {
-        if let Some(wid) = window {
-            if let Ok(mut ws) = vm.native_state_mut::<WindowState>(wid) {
-                let idx = index.unwrap_or(ws.root_layers.len()).min(ws.root_layers.len());
-                ws.root_layers.insert(idx, id);
-            }
-        }
-        if let Ok(mut st) = vm.native_state_mut::<LayerState>(id) {
-            st.parent = None;
-            st.is_primary = true;
-        }
-    }
-}
-
 fn layer_order_mode(vm: &Vm, id: ObjId) -> bool {
     vm.native_state::<LayerState>(id)
         .map(|s| s.absolute_order_mode)
@@ -2263,15 +2210,15 @@ fn exchange_part(vm: &mut Vm, id: ObjId) {
         Err(_) => return,
     };
     if let Some(pid) = parent {
-        if let Ok(mut pst) = vm.native_state_mut::<LayerState>(pid) {
+        if let Ok(pst) = vm.native_state_mut::<LayerState>(pid) {
             pst.children.retain(|x| *x != id);
         }
     } else if let Some(w) = window {
-        if let Ok(mut ws) = vm.native_state_mut::<WindowState>(w) {
+        if let Ok(ws) = vm.native_state_mut::<WindowState>(w) {
             ws.root_layers.retain(|x| *x != id);
         }
     }
-    if let Ok(mut st) = vm.native_state_mut::<LayerState>(id) {
+    if let Ok(st) = vm.native_state_mut::<LayerState>(id) {
         st.parent = None;
     }
 }
@@ -2296,15 +2243,15 @@ fn exchange_join(vm: &mut Vm, id: ObjId, parent: Option<ObjId>, window: Option<O
                     .native_state::<LayerState>(last)
                     .map(|s| s.absolute_order_index)
                     .unwrap_or(0);
-                if let Ok(mut st) = vm.native_state_mut::<LayerState>(id) {
+                if let Ok(st) = vm.native_state_mut::<LayerState>(id) {
                     st.absolute_order_index = last_abs + 1;
                 }
             }
         }
-        if let Ok(mut pst) = vm.native_state_mut::<LayerState>(pid) {
+        if let Ok(pst) = vm.native_state_mut::<LayerState>(pid) {
             pst.children.push(id);
         }
-        if let Ok(mut st) = vm.native_state_mut::<LayerState>(id) {
+        if let Ok(st) = vm.native_state_mut::<LayerState>(id) {
             st.parent = Some(pid);
             st.is_primary = false;
             st.window = win;
@@ -2312,7 +2259,7 @@ fn exchange_join(vm: &mut Vm, id: ObjId, parent: Option<ObjId>, window: Option<O
         }
     } else {
         if let Some(w) = win {
-            if let Ok(mut ws) = vm.native_state_mut::<WindowState>(w) {
+            if let Ok(ws) = vm.native_state_mut::<WindowState>(w) {
                 if !ws.root_layers.contains(&id) {
                     ws.root_layers.push(id);
                     if trace_order_enabled() {
@@ -2322,7 +2269,7 @@ fn exchange_join(vm: &mut Vm, id: ObjId, parent: Option<ObjId>, window: Option<O
                 }
             }
         }
-        if let Ok(mut st) = vm.native_state_mut::<LayerState>(id) {
+        if let Ok(st) = vm.native_state_mut::<LayerState>(id) {
             st.parent = None;
             st.is_primary = false;
             st.window = win;
@@ -2341,11 +2288,11 @@ fn set_layer_absolute_index(vm: &mut Vm, id: ObjId, idx: i64) -> Result<(), TjsT
         (pst.absolute_order_mode, pst.children.clone())
     };
     if !mode {
-        if let Ok(mut pst) = vm.native_state_mut::<LayerState>(pid) {
+        if let Ok(pst) = vm.native_state_mut::<LayerState>(pid) {
             pst.absolute_order_mode = true;
         }
         for (i, c) in kids.iter().enumerate() {
-            if let Ok(mut cs) = vm.native_state_mut::<LayerState>(*c) {
+            if let Ok(cs) = vm.native_state_mut::<LayerState>(*c) {
                 cs.absolute_order_index = i as i64;
             }
         }
@@ -2370,7 +2317,7 @@ fn set_layer_absolute_index(vm: &mut Vm, id: ObjId, idx: i64) -> Result<(), TjsT
     let last = kids.len().saturating_sub(1) as i64;
     let to = to.clamp(0, last.max(0)) as usize;
     if from != to {
-        let mut pst = vm.native_state_mut::<LayerState>(pid)?;
+        let pst = vm.native_state_mut::<LayerState>(pid)?;
         let c = pst.children.remove(from);
         let to = to.min(pst.children.len());
         pst.children.insert(to, c);
@@ -2384,7 +2331,7 @@ fn set_layer_order_index(vm: &mut Vm, id: ObjId, idx: i64) -> Result<(), TjsThro
     let Some(pid) = vm.native_state::<LayerState>(id)?.parent else {
         return Ok(());
     };
-    let mut pst = vm.native_state_mut::<LayerState>(pid)?;
+    let pst = vm.native_state_mut::<LayerState>(pid)?;
     pst.absolute_order_mode = false;
     if let Some(pos) = pst.children.iter().position(|x| *x == id) {
         pst.children.remove(pos);
@@ -2427,8 +2374,8 @@ pub fn exchange_layers(vm: &mut Vm, a: ObjId, b: ObjId, keep_children: bool) {
     exchange_part(vm, a);
     exchange_part(vm, b);
 
-    let mut this_joined: Option<ObjId> = None;
-    let mut target_joined: Option<ObjId> = None;
+    let this_joined: Option<ObjId>;
+    let target_joined: Option<ObjId>;
 
     if let Some(ac) = this_ancestor_child {
         if ac != a {
@@ -2549,28 +2496,28 @@ pub fn exchange_layers(vm: &mut Vm, a: ObjId, b: ObjId, keep_children: bool) {
     // attach primary (Manager::AttachPrimary sets visible=true and opacity=255)
     if let Some(w) = window {
         if this_primary {
-            if let Ok(mut ws) = vm.native_state_mut::<WindowState>(w) {
+            if let Ok(ws) = vm.native_state_mut::<WindowState>(w) {
                 ws.primary_layer = Some(b);
             }
-            if let Ok(mut st) = vm.native_state_mut::<LayerState>(b) {
+            if let Ok(st) = vm.native_state_mut::<LayerState>(b) {
                 st.is_primary = true;
                 st.visible = true;
                 st.opacity = 255;
             }
-            if let Ok(mut st) = vm.native_state_mut::<LayerState>(a) {
+            if let Ok(st) = vm.native_state_mut::<LayerState>(a) {
                 st.is_primary = false;
             }
         }
         if target_primary {
-            if let Ok(mut ws) = vm.native_state_mut::<WindowState>(w) {
+            if let Ok(ws) = vm.native_state_mut::<WindowState>(w) {
                 ws.primary_layer = Some(a);
             }
-            if let Ok(mut st) = vm.native_state_mut::<LayerState>(a) {
+            if let Ok(st) = vm.native_state_mut::<LayerState>(a) {
                 st.is_primary = true;
                 st.visible = true;
                 st.opacity = 255;
             }
-            if let Ok(mut st) = vm.native_state_mut::<LayerState>(b) {
+            if let Ok(st) = vm.native_state_mut::<LayerState>(b) {
                 st.is_primary = false;
             }
         }
@@ -2619,7 +2566,7 @@ pub fn exchange_layers(vm: &mut Vm, a: ObjId, b: ObjId, keep_children: bool) {
 
 pub fn complete_transition(vm: &mut Vm, this: ObjId, _now: i64) -> Result<(), TjsThrow> {
     let tr = {
-        let mut st = vm.native_state_mut::<LayerState>(this)?;
+        let st = vm.native_state_mut::<LayerState>(this)?;
         let taken = st.transition.take();
         st.transition_active = false;
         taken
@@ -2645,13 +2592,13 @@ pub fn complete_transition(vm: &mut Vm, this: ObjId, _now: i64) -> Result<(), Tj
             };
             exchange_layers(vm, this, src, !tr.with_children);
             {
-                let mut st = vm.native_state_mut::<LayerState>(this)?;
+                let st = vm.native_state_mut::<LayerState>(this)?;
                 st.left = sl;
                 st.top = stt;
                 st.visible = sv;
             }
             {
-                let mut s = vm.native_state_mut::<LayerState>(src)?;
+                let s = vm.native_state_mut::<LayerState>(src)?;
                 s.left = tl;
                 s.top = tt;
                 s.visible = tv;
@@ -2683,7 +2630,7 @@ pub fn poll_transitions(vm: &mut Vm, now: i64) -> Result<bool, TjsThrow> {
     let mut completed: Vec<ObjId> = Vec::new();
     let mut callbacks: Vec<(Value, i64)> = Vec::new();
     for id in ids {
-        let mut st = match vm.native_state_mut::<LayerState>(id) {
+        let st = match vm.native_state_mut::<LayerState>(id) {
             Ok(s) => s,
             Err(_) => continue,
         };

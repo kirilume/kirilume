@@ -21,11 +21,11 @@ pub mod tree_owner;
 pub mod video;
 pub mod window;
 
-use tjs2::{TjsThrow, Value, Vm};
+use tjs2::{TjsThrow, Vm};
 
 use crate::main::host::HostHandle;
 
-pub fn install(vm: &mut Vm, host: HostHandle) -> Result<(), TjsThrow> {
+pub fn install(vm: &mut Vm, _host: HostHandle) -> Result<(), TjsThrow> {
     let defs = [
         &system::SYSTEM_CLASS,
         &kagparser::KAGPARSER_CLASS,

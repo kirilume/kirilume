@@ -1,0 +1,76 @@
+name: Issue Format
+
+# Issues must be filed through the issue forms (blank issues are disabled);
+# this guard re-checks the resulting body so API-created or hand-edited
+# issues that drop the required sections are labelled and closed.
+on:
+  issues:
+    types: [opened, edited, reopened]
+
+permissions:
+  issues: write
+
+jobs:
+  check:
+    name: Validate issue format
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check required template sections
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number }}
+          ASSOC: ${{ github.event.issue.author_association }}
+        run: |
+          set -euo pipefail
+          case "$ASSOC" in
+            OWNER | MEMBER | COLLABORATOR)
+              echo "maintainer issue: skipping format check"
+              exit 0
+              ;;
+          esac
+
+          body="$(gh api "repos/$GH_REPO/issues/$ISSUE" --jq '.body // ""')"
+          has() { grep -qF "$1" <<<"$body"; }
+
+          bug_ok=1
+          for h in "### 问题描述" "### 复现步骤" "### 运行环境"; do
+            has "$h" || bug_ok=0
+          done
+          feature_ok=1
+          for h in "### 需求描述" "### 期望行为"; do
+            has "$h" || feature_ok=0
+          done
+
+          labels="$(gh api "repos/$GH_REPO/issues/$ISSUE" --jq '.labels[].name')"
+          labelled=0
+          if grep -qx "invalid-format" <<<"$labels"; then
+            labelled=1
+          fi
+
+          if [ "$bug_ok" = 1 ] || [ "$feature_ok" = 1 ]; then
+            echo "issue format ok"
+            if [ "$labelled" = 1 ]; then
+              gh issue edit "$ISSUE" --remove-label invalid-format
+              gh issue comment "$ISSUE" --body "Issue 格式校验已通过，已移除 \`invalid-format\` 标签。"
+            fi
+            exit 0
+          fi
+
+          echo "::error::issue #$ISSUE is missing the required template sections"
+          gh label create invalid-format --color B60205 \
+            --description "Issue 未按模板格式填写" 2>/dev/null || true
+          gh issue edit "$ISSUE" --add-label invalid-format
+          if [ "$labelled" = 0 ]; then
+            read -r -d '' msg <<'EOF' || true
+          此 Issue 未按模板格式填写（缺少必填小节）：
+
+          - Bug 反馈必须包含：`### 问题描述`、`### 复现步骤`、`### 运行环境`
+          - 功能建议必须包含：`### 需求描述`、`### 期望行为`
+
+          请使用仓库的 Issue 模板重新填写（编辑正文后校验会自动重跑），补齐后重新打开本 Issue。
+          EOF
+            gh issue comment "$ISSUE" --body "$msg"
+          fi
+          gh issue close "$ISSUE" --reason "not planned" || gh issue close "$ISSUE"

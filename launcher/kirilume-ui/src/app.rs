@@ -660,7 +660,7 @@ impl LauncherApp {
             .map(|r| r.game_id == game.id)
             .unwrap_or(false);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_H), Sense::hover());
-        let resp = ui.interact(rect, ui.id().with(("card", game.id)), Sense::click());
+        let resp = ui.interact(rect, ui.scope_id().with(("card", game.id)), Sense::click());
         let hovered = resp.hovered();
         let painter = ui.painter().clone();
         painter.rect_filled(rect, CornerRadius::same(14), theme::CARD);
@@ -1937,7 +1937,7 @@ impl LauncherApp {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(250));
-        egui::Area::new(egui::Id::new("toasts"))
+        egui::Area::new(egui::Id::unique("toasts"))
             .order(egui::Order::Tooltip)
             .anchor(Align2::RIGHT_BOTTOM, [-18.0, -18.0])
             .show(ctx, |ui| {
@@ -2078,6 +2078,9 @@ fn gesture_commands(
     cmds
 }
 
+// On Android the cfg block below always returns, so the final fallback is
+// unreachable there.
+#[allow(unreachable_code)]
 fn data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("KIRILUME_DATA_DIR") {
         if !dir.trim().is_empty() {

@@ -173,7 +173,7 @@ fn array_get_index(vm: &mut Vm, this: ObjId, idx: &Value) -> Result<Value, TjsTh
 
 fn array_set_index(vm: &mut Vm, this: ObjId, idx: &Value, val: Value) -> Result<(), TjsThrow> {
     if let Some(i) = index_key(idx) {
-        let mut st = vm.native_state_mut::<ArrayState>(this)?;
+        let st = vm.native_state_mut::<ArrayState>(this)?;
         let n = normalize_index(i, st.items.len());
         if n < 0 {
             return Err(TjsThrow::error(format!(
@@ -197,7 +197,7 @@ fn array_set_index(vm: &mut Vm, this: ObjId, idx: &Value, val: Value) -> Result<
 
 fn array_delete_index(vm: &mut Vm, this: ObjId, idx: &Value) -> Result<bool, TjsThrow> {
     if let Some(i) = index_key(idx) {
-        let mut st = vm.native_state_mut::<ArrayState>(this)?;
+        let st = vm.native_state_mut::<ArrayState>(this)?;
         let n = normalize_index(i, st.items.len());
         if n < 0 || n as usize >= st.items.len() {
             return Ok(false);

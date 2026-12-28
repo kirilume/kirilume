@@ -886,7 +886,7 @@ fn record_emote(
             return;
         }
     }
-    if let Ok(mut st) = vm.native_state_mut::<D3DEmotePlayerState>(eid) {
+    if let Ok(st) = vm.native_state_mut::<D3DEmotePlayerState>(eid) {
         st.hit = Some(hit);
         st.animating = hit.animating;
     }
@@ -1571,7 +1571,7 @@ fn compose_gpu_to(
 }
 
 fn gpu_state_for(vm: &mut Vm, dev: ObjId) -> Option<std::rc::Rc<std::cell::RefCell<GpuDeviceState>>> {
-    let mut st = vm.native_state_mut::<D3DDeviceState>(dev).ok()?;
+    let st = vm.native_state_mut::<D3DDeviceState>(dev).ok()?;
     if st.gpu.is_none() {
         st.gpu = Some(std::rc::Rc::new(std::cell::RefCell::new(
             GpuDeviceState::default(),

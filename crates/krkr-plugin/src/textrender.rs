@@ -179,7 +179,6 @@ impl Default for Character {
 struct KeyWait {
     pos: i64,
     time: f64,
-    label: String,
 }
 
 #[derive(Clone)]
@@ -472,7 +471,7 @@ impl<'a> Ctx<'a> {
             return None;
         }
         let result = self.vm.call_value(cb, Some(self.this), args);
-        if let Ok(mut slot) = self.vm.native_state_mut::<TextRenderSlot>(self.this) {
+        if let Ok(slot) = self.vm.native_state_mut::<TextRenderSlot>(self.this) {
             if let Some(live) = slot.state.take() {
                 self.state = live;
             }
@@ -712,15 +711,11 @@ impl<'a> Ctx<'a> {
         delay.max(0.0)
     }
 
-    fn add_key_wait(&mut self, label: &str, wait: f64) {
+    fn add_key_wait(&mut self, _label: &str, wait: f64) {
         let st = &mut self.state;
         let pos = st.chars.len() as i64;
         let time = st.elapsed;
-        st.key_waits.push(KeyWait {
-            pos,
-            time,
-            label: label.to_string(),
-        });
+        st.key_waits.push(KeyWait { pos, time });
         if wait > 0.0 {
             let ts = st.time_scale;
             st.elapsed += wait * ts;
@@ -739,17 +734,14 @@ impl<'a> Ctx<'a> {
             vertical = st.vertical;
             rubyoffset = st.state.rubyoffset as f64;
         }
-        let (mut px, mut py) = (0.0, 0.0);
-        if vertical {
+        let (px, py) = if vertical {
             let first_size = self.state.chars.last().map(|c| c.size).unwrap_or(0.0);
-            px = first_size + rubyoffset;
-            py = 0.0;
+            (first_size + rubyoffset, 0.0)
         } else {
             let first_cw = self.state.chars.last().map(|c| c.cw).unwrap_or(0.0);
             let ruby_width = self.measure_ruby_width_at(ruby_text, ruby_size);
-            px = (first_cw - ruby_width) / 2.0;
-            py = -ruby_size - rubyoffset;
-        }
+            ((first_cw - ruby_width) / 2.0, -ruby_size - rubyoffset)
+        };
         let st = &mut self.state;
         if let Some(first) = st.chars.last_mut() {
             first.ruby.push(RubyPart {
@@ -2144,7 +2136,12 @@ macro_rules! tr_method {
     ($name:ident, |$ctx:ident, $args:ident| $body:block) => {
         fn $name(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
             let state = take_state(vm, this)?;
+            // Only some expansions mutate ctx; allow unused_mut here instead
+            // of letting the lint strip the shared macro's `mut`.
+            #[allow(unused_mut)]
             let mut $ctx = Ctx { vm, this, state };
+            // Only some expansions read args.
+            #[allow(unused_variables)]
             let $args: &[Value] = args;
             let result = (|| -> Result<Value, TjsThrow> { $body })();
             let Ctx { vm, this, state } = $ctx;
@@ -2487,7 +2484,7 @@ fn apply_font_dict(ctx: &mut Ctx, dict: &Value) {
         resolve_bool(vm, dict, "edge", cur_edge, &mut st.state.edge);
         if !st.options.ignore_size {
             if let Some(v) = prop_get(vm, dict, "size") {
-                let mut size = st.state.fontsize;
+                let size;
                 match &v {
                     Value::String(s) => {
                         let s = s.as_ref();

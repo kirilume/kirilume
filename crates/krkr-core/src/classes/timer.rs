@@ -109,7 +109,7 @@ fn timer_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tj
         Some(v) => tjs2::ops::to_string(v),
     };
     {
-        let mut st = vm.native_state_mut::<TimerState>(this)?;
+        let st = vm.native_state_mut::<TimerState>(this)?;
         st.target = target;
         st.action_name = action_name;
     }
@@ -159,7 +159,7 @@ fn timer_set_interval(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThr
     };
     let h = host_handle(vm);
     let now = h.as_ref().map(now_fixed).unwrap_or(0);
-    let mut st = vm.native_state_mut::<TimerState>(this)?;
+    let st = vm.native_state_mut::<TimerState>(this)?;
     st.interval = iv;
     if st.enabled {
         if let Some(h) = &h {
@@ -181,7 +181,7 @@ fn timer_set_enabled(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThro
     let on = tjs2::ops::truthy(&val);
     let h = host_handle(vm);
     let now = h.as_ref().map(now_fixed).unwrap_or(0);
-    let mut st = vm.native_state_mut::<TimerState>(this)?;
+    let st = vm.native_state_mut::<TimerState>(this)?;
     st.enabled = on;
     if let Some(h) = &h {
         if on {
@@ -274,7 +274,7 @@ fn async_trigger_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<V
         Some(v) => tjs2::ops::to_string(v),
     };
     {
-        let mut st = vm.native_state_mut::<AsyncTriggerState>(this)?;
+        let st = vm.native_state_mut::<AsyncTriggerState>(this)?;
         st.target = target;
         st.action_name = action_name;
     }
@@ -328,7 +328,7 @@ fn trigger_get_cached(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 
 fn trigger_set_cached(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let v = tjs2::ops::truthy(&val);
-    let mut st = vm.native_state_mut::<AsyncTriggerState>(this)?;
+    let st = vm.native_state_mut::<AsyncTriggerState>(this)?;
     if st.cached != v {
         st.cached = v;
         if let Some(h) = host_handle(vm) {
@@ -345,7 +345,7 @@ fn trigger_get_mode(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 
 fn trigger_set_mode(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let v = tjs2::ops::to_integer(&val);
-    let mut st = vm.native_state_mut::<AsyncTriggerState>(this)?;
+    let st = vm.native_state_mut::<AsyncTriggerState>(this)?;
     if st.mode != v {
         st.mode = v;
         if let Some(h) = host_handle(vm) {
@@ -391,7 +391,7 @@ fn poll_timers(vm: &mut Vm, now_ms: i64) -> Result<(), TjsThrow> {
             dead.push(id);
             continue;
         }
-        let Ok(mut st) = vm.native_state_mut::<TimerState>(id) else {
+        let Ok(st) = vm.native_state_mut::<TimerState>(id) else {
             dead.push(id);
             continue;
         };
@@ -440,7 +440,7 @@ fn fire_timer(vm: &mut Vm, h: &HostHandle, id: ObjId, n: u32) -> Result<(), TjsT
     for _ in 0..n {
         post_event_h(h, Some(id), Some(id), "onTimer", tag, flags, Vec::new());
     }
-    let mut st = vm.native_state_mut::<TimerState>(id)?;
+    let st = vm.native_state_mut::<TimerState>(id)?;
     st.counter = counter.wrapping_add(1);
     Ok(())
 }

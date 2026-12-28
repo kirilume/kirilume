@@ -211,7 +211,6 @@ impl MotionInst {
 struct NodeRef {
     motion_inst: usize,
     node_idx: usize,
-    parent_node: Option<usize>,
     current_sub: Option<SubMotionRef>,
     current_sub_inst: Option<usize>,
     render_method: Vec<EmoteRenderMethod>,
@@ -250,11 +249,10 @@ struct NodeRef {
 }
 
 impl NodeRef {
-    fn new(motion_inst: usize, node_idx: usize, parent_node: Option<usize>) -> Self {
+    fn new(motion_inst: usize, node_idx: usize) -> Self {
         NodeRef {
             motion_inst,
             node_idx,
-            parent_node,
             current_sub: None,
             current_sub_inst: None,
             render_method: Vec::new(),
@@ -432,15 +430,6 @@ impl EmoteEngine {
         }
     }
 
-    fn rand_next(&mut self) -> u32 {
-        let mut x = self.rng_state;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.rng_state = x;
-        (x >> 16) as u32
-    }
-
     pub fn reset(&mut self) {
         self.control_tick = 0.0;
         self.curr_timeline.clear();
@@ -570,24 +559,8 @@ impl EmoteEngine {
         r
     }
 
-    fn find_var_by_name(&self, name: &str) -> Option<EmoteVar> {
-        let key = control_key(name);
-        for f in self.files() {
-            if let Some(v) = f.find_var(&key) {
-                return Some(v.clone());
-            }
-        }
-        None
-    }
-
     fn control_variable(&self, name: &str) -> Option<f32> {
         self.control_variables.get(&control_key(name)).copied()
-    }
-
-    fn named_variable_slot(&mut self, key: &str) -> &mut EmoteNamedVariable {
-        self.var_cache
-            .entry(key.to_string())
-            .or_insert(EmoteNamedVariable::default())
     }
 
     pub fn reset_named_variables(&mut self) {
@@ -1461,12 +1434,6 @@ fn node_label(arena: &PoseArena, nid: usize) -> String {
         .unwrap_or_default()
 }
 
-fn model_node_frames_len(arena: &PoseArena, mi: usize, node_idx: usize) -> usize {
-    node_model(arena, mi, node_idx)
-        .map(|n| n.frames.len())
-        .unwrap_or(0)
-}
-
 fn model_motion_self_sync(arena: &PoseArena, mi: usize) -> f64 {
     arena
         .motions
@@ -1474,12 +1441,6 @@ fn model_motion_self_sync(arena: &PoseArena, mi: usize) -> f64 {
         .and_then(|inst| inst.file.motions.get(inst.motion_idx))
         .map(|m| m.self_sync_time)
         .unwrap_or(0.0)
-}
-
-fn node_frame_clone(arena: &PoseArena, mi: usize, node_idx: usize, fidx: usize) -> Option<EmoteFrame> {
-    node_model(arena, mi, node_idx)
-        .and_then(|n| n.frames.get(fidx))
-        .cloned()
 }
 
 fn get_node_ref(arena: &PoseArena, inst_id: usize, node_idx: usize) -> Option<usize> {
@@ -1519,11 +1480,10 @@ fn motion_progress(
         if idx >= motion.nodes.len() {
             continue;
         }
-        let parent_node = arena.motions[inst_id].parent_node;
         let nid = arena.nodes.len();
         arena
             .nodes
-            .push(NodeRef::new(inst_id, idx, parent_node));
+            .push(NodeRef::new(inst_id, idx));
         arena.motions[inst_id].node_slots.push(nid);
         arena.motions[inst_id].node_by_index[idx] = Some(nid);
     }
@@ -1835,18 +1795,18 @@ fn node_progress(
                 Some(f) => f,
                 None => return,
             };
-            let mut curr_coordx;
-            let mut curr_coordy;
-            let mut curr_coordz;
-            let mut curr_opa;
-            let mut curr_angle;
-            let mut curr_sx;
-            let mut curr_sy;
-            let mut curr_zx;
-            let mut curr_zy;
-            let mut curr_ox;
-            let mut curr_oy;
-            let mut curr_time_offset;
+            let curr_coordx;
+            let curr_coordy;
+            let curr_coordz;
+            let curr_opa;
+            let curr_angle;
+            let curr_sx;
+            let curr_sy;
+            let curr_zx;
+            let curr_zy;
+            let curr_ox;
+            let curr_oy;
+            let curr_time_offset;
             let mut is_need_bp = false;
             let mut curr_bp = [0.0f32; 32];
             let mut f_coordx = frame.coord_x;

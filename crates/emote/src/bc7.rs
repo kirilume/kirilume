@@ -372,8 +372,6 @@ fn decode_mode45(br: &mut BitReader, mode: i32, out: &mut [u8; 64]) {
     } else {
         2
     };
-    let mut cidx = [0u8; 16];
-    let mut aidx = [0u8; 16];
     let idx_sel_bool = mode == 4 && idx_sel != 0;
     let (fbits, sbits) = if idx_sel_bool {
         (abits, cbits)
@@ -388,13 +386,11 @@ fn decode_mode45(br: &mut BitReader, mode: i32, out: &mut [u8; 64]) {
     for i in 0..16 {
         second[i] = br.get(if i == 0 { sbits - 1 } else { sbits }) as u8;
     }
-    if idx_sel_bool {
-        aidx = first;
-        cidx = second;
+    let (aidx, cidx) = if idx_sel_bool {
+        (first, second)
     } else {
-        cidx = first;
-        aidx = second;
-    }
+        (second, first)
+    };
     let cw: &[u8] = if cbits == 3 { &WEIGHTS3 } else { &WEIGHTS2 };
     let aw: &[u8] = if abits == 3 { &WEIGHTS3 } else { &WEIGHTS2 };
     let mut cpal = [[0u8; 3]; 8];

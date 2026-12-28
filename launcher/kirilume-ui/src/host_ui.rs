@@ -91,7 +91,7 @@ pub fn show(ctx: &egui::Context, dlg: &mut HostUiDialog) -> Option<HostUiAnswer>
 
     // Dimmed backdrop; clicking it cancels input / closes the menu.
     let screen = ctx.viewport_rect();
-    egui::Area::new(egui::Id::new("kirilume-hud-dim"))
+    egui::Area::new(egui::Id::unique("kirilume-hud-dim"))
         .order(egui::Order::Foreground)
         .fixed_pos(egui::Pos2::ZERO)
         .show(ctx, |ui| {
@@ -118,7 +118,7 @@ pub fn show(ctx: &egui::Context, dlg: &mut HostUiDialog) -> Option<HostUiAnswer>
 
     let panel_w = (screen.width() - 56.0).clamp(260.0, 430.0);
     let screen_h = screen.height();
-    egui::Area::new(egui::Id::new("kirilume-hud-panel"))
+    egui::Area::new(egui::Id::unique("kirilume-hud-panel"))
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
@@ -135,7 +135,7 @@ pub fn show(ctx: &egui::Context, dlg: &mut HostUiDialog) -> Option<HostUiAnswer>
                             text,
                             buttons,
                         } => {
-                            let mut back = false;
+                            let back = false;
                             let mut close = false;
                             header(ui, caption, None, &mut close);
                             let _ = back;
@@ -205,7 +205,7 @@ pub fn show(ctx: &egui::Context, dlg: &mut HostUiDialog) -> Option<HostUiAnswer>
                             prompt,
                             ..
                         } => {
-                            let mut back = false;
+                            let back = false;
                             let mut close = false;
                             header(
                                 ui,

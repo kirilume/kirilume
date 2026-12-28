@@ -72,7 +72,7 @@ pub struct StorageManager {
     /// Reference `System.dataPath`: default save directory `savedata/`.
     pub save_dir_str: String,
     auto_paths: Vec<AutoEntry>,
-    pub mounts: Vec<ArchiveMount>,
+    mounts: Vec<ArchiveMount>,
     /// XP3 extraction/content filter hook registered by the `xp3filter`
     /// plugin (`xp3filter.tjs` isolated VM).
     xp3_filter: RefCell<Option<Box<dyn Xp3FilterHook>>>,
@@ -91,17 +91,6 @@ pub struct StorageManager {
     audio_decoders: Vec<std::sync::Arc<dyn crate::media::audio::AudioDecoder>>,
     text_encoding: String,
     text_encoding_explicit: bool,
-}
-
-fn lookup_key(name: &str) -> String {
-    let mut s = name.replace('\\', "/");
-    while let Some(rest) = s.strip_prefix("./") {
-        s = rest.to_string();
-    }
-    while let Some(rest) = s.strip_prefix('/') {
-        s = rest.to_string();
-    }
-    s.to_lowercase()
 }
 
 fn to_slash(s: &str) -> String {
@@ -424,28 +413,6 @@ impl StorageManager {
             Some((mount_idx, rel.to_string()))
         } else {
             None
-        }
-    }
-
-    fn try_rel(&self, rel: &str, placed: String, out: &mut Option<Found>) {
-        if out.is_some() {
-            return;
-        }
-        if let Some(p) = self.local_candidate(rel) {
-            *out = Some(Found {
-                location: Location::Local(p),
-                placed,
-            });
-            return;
-        }
-        for i in 0..self.mounts.len() {
-            if let Some((mount, name)) = self.archive_candidate(i, rel) {
-                *out = Some(Found {
-                    location: Location::Archive { mount, name },
-                    placed: format!("{}>{}", self.mounts[mount].archive_path, rel),
-                });
-                return;
-            }
         }
     }
 

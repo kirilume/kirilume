@@ -1,7 +1,6 @@
 //! Rust port of the original internal `scriptsEx.dll` plugin
 //! (`plugins/scriptsEx.cpp`): extra static helpers attached to `Scripts`.
 
-use krkr_core::main::host::host_handle;
 use krkr_core::main::{PluginContext, PluginDef};
 use tjs2::ops;
 use tjs2::{MemberFlags, NativeMemberDef, NativeMemberKind, ObjId, TjsThrow, Value, Vm};
@@ -480,56 +479,6 @@ fn se_safe_eval_storage(vm: &mut Vm, _this: ObjId, args: &[Value]) -> Result<Val
     Ok(Value::Void)
 }
 
-fn bitap_search(text: &[u8], pattern: &[u8], k: usize, chbits: usize, use64: bool) -> i64 {
-    if text.is_empty() || pattern.is_empty() {
-        return if pattern.is_empty() { 0 } else { -3 };
-    }
-    let bits = if use64 { 64 } else { 32 };
-    if pattern.len() >= bits {
-        return -2;
-    }
-    let char_mask: usize = (1usize << chbits.min(16)) - 1;
-    if pattern.len() < 31 {
-        // u32 path; pattern.len() < 32 guaranteed in caller when !use64
-    }
-    let pattern_len = pattern.len();
-    let text_len = text.len();
-    let mut pmask = vec![if use64 { u64::MAX } else { u32::MAX as u64 }; char_mask + 1];
-    for (i, &c) in pattern.iter().enumerate() {
-        let idx = (c as usize) & char_mask;
-        let clear = !(1u64 << i);
-        pmask[idx] &= clear;
-    }
-    let eop: u64 = 1u64 << pattern_len;
-    let mut r = vec![u64::MAX & !1u64; k + 1];
-    for (i, &ch) in text.iter().enumerate() {
-        let tm = pmask[(ch as usize) & char_mask];
-        let old_rd1 = r[0];
-        r[0] |= tm;
-        r[0] = r[0].wrapping_shl(1);
-        if use64 {
-            // keep full 64 bits
-        } else {
-            r[0] &= 0xffff_ffff;
-        }
-        for d in 1..=k {
-            let tmp = r[d];
-            r[d] = (old_rd1 & (r[d] | tm)).wrapping_shl(1);
-            if !use64 {
-                r[d] &= 0xffff_ffff;
-            }
-            let _ = tmp;
-            // old_rd1 must be previous R[d-1] before update
-            // handled below by storing previous values properly
-            let _ = tmp;
-        }
-        if r[k] & eop == 0 {
-            return (1 + i - pattern_len) as i64;
-        }
-    }
-    -1
-}
-
 fn bitap_fuzzy(text: &[u8], pattern: &[u8], k: usize, chbits: usize) -> i64 {
     if text.is_empty() || pattern.is_empty() {
         return if pattern.is_empty() { 0 } else { -3 };
@@ -611,10 +560,6 @@ fn se_string_fuzzy_search(_vm: &mut Vm, _this: ObjId, args: &[Value]) -> Result<
 
 fn se_rehash(_vm: &mut Vm, _this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
     Ok(Value::Void)
-}
-
-fn const_getter(v: i64) -> impl Fn(&mut Vm, ObjId) -> Result<Value, TjsThrow> + Copy {
-    move |_vm, _this| Ok(Value::Integer(v))
 }
 
 fn c_pf_member_ensure(_vm: &mut Vm, _this: ObjId) -> Result<Value, TjsThrow> {

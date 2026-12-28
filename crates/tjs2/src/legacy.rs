@@ -106,13 +106,6 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn u8(&mut self) -> Result<u8, TjsThrow> {
-        self.need(1)?;
-        let v = self.b[self.pos];
-        self.pos += 1;
-        Ok(v)
-    }
-
     fn u16(&mut self) -> Result<u16, TjsThrow> {
         self.need(2)?;
         let v = u16::from_le_bytes([self.b[self.pos], self.b[self.pos + 1]]);
@@ -134,10 +127,6 @@ impl<'a> Reader<'a> {
         ]);
         self.pos += 4;
         Ok(v)
-    }
-
-    fn u32(&mut self) -> Result<u32, TjsThrow> {
-        Ok(self.i32()? as u32)
     }
 
     fn u64(&mut self) -> Result<u64, TjsThrow> {
@@ -1953,13 +1942,6 @@ fn context_exception_object(vm: &mut Vm, err: TjsThrow) -> Value {
 }
 
 impl<'a> LegacyRun<'a> {
-    fn this_value(&self) -> Value {
-        match self.this_obj {
-            Some(id) => Value::Object(id),
-            None => Value::Null,
-        }
-    }
-
     fn caller_this(&self) -> ObjId {
         self.this_id
     }
@@ -1969,14 +1951,6 @@ impl<'a> LegacyRun<'a> {
             return Err(TjsThrow::error("legacy VM data index out of range"));
         }
         Ok(self.ctx.data[idx as usize].clone())
-    }
-
-    fn data_string(&self, idx: i32) -> Result<String, TjsThrow> {
-        let v = self.data(idx)?;
-        match v {
-            Value::String(s) => Ok(s.to_string()),
-            _ => Err(TjsThrow::error("legacy VM data is not a string")),
-        }
     }
 
     fn reg_bin_op(&mut self, group: u8, dst: i32, src: i32) -> Result<(), TjsThrow> {

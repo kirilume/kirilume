@@ -56,6 +56,8 @@ fn choose_surface_format(caps: &wgpu::SurfaceCapabilities) -> Option<wgpu::Textu
 
 impl WgpuHost {
     fn new_inner(window: Option<Arc<Window>>, allow_surface: bool) -> Option<Self> {
+        // Only the Windows fallback below reads WGPU_BACKEND.
+        #[cfg_attr(not(windows), allow(unused_variables))]
         let env_backend = std::env::var("WGPU_BACKEND").is_ok();
         #[cfg(windows)]
         let desc = {
@@ -69,7 +71,7 @@ impl WgpuHost {
         };
         #[cfg(not(windows))]
         let desc = wgpu::InstanceDescriptor::from_env_or_default();
-        let mut instance = wgpu::Instance::new(&desc);
+        let instance = wgpu::Instance::new(&desc);
         let make_surface = |inst: &wgpu::Instance| match (&window, allow_surface) {
             (Some(w), true) => match inst.create_surface(w.clone()) {
                 Ok(s) => Some(s),
@@ -80,6 +82,8 @@ impl WgpuHost {
             },
             _ => None,
         };
+        // Only the #[cfg(windows)] fallback below swaps the surface.
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut surface = make_surface(&instance);
         let mut adapter = pollster::block_on(instance.request_adapter(
             &wgpu::RequestAdapterOptions {
@@ -122,7 +126,7 @@ impl WgpuHost {
                 .ok();
             }
             if ad.is_some() {
-                instance = inst2;
+                // Surface keeps the instance alive internally.
                 surface = surf2;
                 adapter = ad;
             }

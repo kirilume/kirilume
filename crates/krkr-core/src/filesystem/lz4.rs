@@ -150,7 +150,6 @@ pub fn decompress_lz4_frame(data: &[u8]) -> Result<Vec<u8>, String> {
                 if pos + 4 > data.len() {
                     return Err(ERR.into());
                 }
-                pos += 4;
             }
             break;
         }

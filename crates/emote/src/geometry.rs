@@ -216,6 +216,7 @@ pub struct EmoteSurfaceContribution {
 
 pub const K_EMOTE_LINEAR_INHERIT_MASK: u32 = 0x1F0;
 /// C++-style name alias.
+#[allow(non_upper_case_globals)]
 pub const kEmoteLinearInheritMask: u32 = K_EMOTE_LINEAR_INHERIT_MASK;
 
 #[derive(Clone, Copy, Debug)]

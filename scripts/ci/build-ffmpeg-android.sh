@@ -10,18 +10,15 @@
 set -euo pipefail
 
 OUT="${1:-dist/android/arm64-v8a/libffmpeg.so}"
-# The script cd's into the build dir: resolve relative outputs against the
-# caller's cwd first.
-case "$OUT" in
-  /* | [A-Za-z]:*) ;;
-  *) OUT="$(pwd)/$OUT" ;;
-esac
 API=26
 ABI="aarch64-linux-android${API}"
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/ci/ffmpeg-common.sh
 source "$script_dir/ffmpeg-common.sh"
+# The script cd's into the build dir: resolve relative outputs against the
+# caller's cwd first.
+OUT="$(ffmpeg_abs_path "$OUT")"
 
 find_ndk() {
   local ndk="${ANDROID_NDK_HOME:-${NDK_HOME:-}}"
@@ -91,16 +88,7 @@ echo "[ffmpeg-android] linking single libffmpeg.so"
 # Export only the public API the engine resolves; hiding everything else keeps
 # whole-archive internal data symbols local (non-preemptible) for PIC linking.
 ver="$work/libffmpeg.ver"
-{
-  echo "{"
-  echo "  global:"
-  for sym in "${FFMPEG_EXPORT_SYMBOLS[@]}"; do
-    echo "    $sym;"
-  done
-  echo "  local:"
-  echo "    *;"
-  echo "};"
-} >"$ver"
+ffmpeg_write_version_script "$ver"
 so="$work/libffmpeg.so"
 "$CC" -shared -o "$so" -Wl,-soname,libffmpeg.so \
   -Wl,--version-script="$ver" \

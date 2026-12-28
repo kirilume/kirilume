@@ -5,10 +5,8 @@ use tjs2::{ObjId, TjsThrow, Value, Vm};
 use crate::classes::font::{layer_font_state, pick_font};
 use crate::classes::image_ops::{self, Clip};
 use crate::classes::layer_core::{
-    abs_origin, complete_transition, dispatch_layer_event, exchange_layers,
-    get_most_front_child_at, layer_state, node_focusable, notify_enabled_changes, node_enabled,
-    ordered_children, search_first_focusable, set_focus_to, set_mode_layer, remove_mode_layer,
-    snapshot_enabled, blur_tree, root_of, tree_preorder, LayerState, LayerTransition,
+    abs_origin, complete_transition, dispatch_layer_event,
+    get_most_front_child_at, node_enabled, search_first_focusable, set_focus_to, set_mode_layer, remove_mode_layer, root_of, LayerState, LayerTransition,
     get_next_focusable_candidate, get_prev_focusable_candidate,
 };
 use crate::classes::window::WindowState;
@@ -227,7 +225,6 @@ pub fn layer_set_pos(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, 
         }
         st.apply_set_size(w, h);
     }
-    drop(st);
     mark_render(vm);
     Ok(Value::Void)
 }
@@ -238,7 +235,6 @@ pub fn layer_set_size(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value,
     let st = vm.native_state_mut::<LayerState>(this)?;
     st.apply_set_size(w, h);
     let primary = st.is_primary;
-    drop(st);
     if primary {
         if let Some(ws) = {
             let win = vm.native_state::<LayerState>(this).ok().and_then(|s| s.window);
@@ -258,7 +254,6 @@ pub fn layer_set_size_to_image_size(vm: &mut Vm, this: ObjId, _args: &[Value]) -
         return Err(TjsThrow::error("layer has no image"));
     }
     st.apply_set_size(w, h);
-    drop(st);
     mark_render(vm);
     Ok(Value::Void)
 }
@@ -272,7 +267,6 @@ pub fn layer_set_image_pos(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<V
     }
     st.image_left = x;
     st.image_top = y;
-    drop(st);
     mark_render(vm);
     Ok(Value::Void)
 }
@@ -289,7 +283,6 @@ pub fn layer_set_image_size(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<
     }
     st.apply_image_size(w, h);
     st.touch_image();
-    drop(st);
     mark_render(vm);
     Ok(Value::Void)
 }
@@ -389,7 +382,7 @@ pub fn layer_load_images(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Val
         None => None,
     };
     {
-        let mut st = vm.native_state_mut::<LayerState>(this)?;
+        let st = vm.native_state_mut::<LayerState>(this)?;
         st.apply_image_size(w, h);
         st.pixels = img.pixels;
         st.image_width = w;
@@ -432,7 +425,7 @@ pub fn layer_load_province_image(vm: &mut Vm, this: ObjId, args: &[Value]) -> Re
         .ok_or_else(|| TjsThrow::error(format!("storage '{}' was not found", name)))?;
     let pimg = crate::media::image::decode_image_province(&data)
         .map_err(|e| TjsThrow::error(e.to_string()))?;
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     if st.image_width <= 0 || st.image_height <= 0 {
         return Err(TjsThrow::error("not drawable layer type"));
     }
@@ -474,7 +467,7 @@ pub fn layer_save_layer_image(vm: &mut Vm, this: ObjId, args: &[Value]) -> Resul
         (st.pixels.clone(), st.image_width as u32, st.image_height as u32)
     };
     let data = encode_image(&px, w, h, &typ)?;
-    let hd = host_handle(vm).ok_or_else(|| TjsThrow::error("host not available"))?;
+    let _hd = host_handle(vm).ok_or_else(|| TjsThrow::error("host not available"))?;
     crate::main::plugin::storage_write_vm(vm, &name, &data).map_err(TjsThrow::error)?;
     Ok(Value::Void)
 }
@@ -563,7 +556,7 @@ pub fn layer_set_main_pixel(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<
     let x = arg_i64(args, 0);
     let y = arg_i64(args, 1);
     let color = arg_i64(args, 2) as u32;
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     if st.image_width <= 0 || st.image_height <= 0 {
         return Err(TjsThrow::error("not drawable layer type"));
     }
@@ -580,7 +573,6 @@ pub fn layer_set_main_pixel(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<
         st.pixels[i + 2] = (rgb & 0xff) as u8;
     }
     st.touch_image();
-    drop(st);
     mark_render(vm);
     Ok(Value::Void)
 }
@@ -603,7 +595,7 @@ pub fn layer_set_mask_pixel(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<
     let x = arg_i64(args, 0);
     let y = arg_i64(args, 1);
     let v = arg_i64(args, 2).clamp(0, 255) as u8;
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     if st.image_width <= 0 || st.image_height <= 0 {
         return Err(TjsThrow::error("not drawable layer type"));
     }
@@ -769,7 +761,6 @@ pub fn layer_fill_rect(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value
         }
     }
     st.touch_image();
-    drop(st);
     mark_render(vm);
     Ok(Value::Void)
 }
@@ -895,7 +886,6 @@ pub fn layer_color_rect(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Valu
         }
     }
     st.touch_image();
-    drop(st);
     mark_render(vm);
     Ok(Value::Void)
 }
@@ -927,7 +917,7 @@ fn draw_text_common(
         return Ok(());
     };
     let prerender = crate::classes::font::prerender_for(&hb, &fstate);
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     if st.image_width <= 0 || st.image_height <= 0 {
         return Err(TjsThrow::error("not drawable layer type"));
     }
@@ -980,7 +970,6 @@ fn draw_text_common(
         prerender.as_deref(),
     );
     st.touch_image();
-    drop(st);
     drop(hb);
     mark_render(vm);
     Ok(())
@@ -1095,7 +1084,7 @@ impl SrcImage {
                 if let Ok(st) = vm.native_state_mut::<LayerState>(id) {
                     st.pixels = px;
                 }
-            } else if let Ok(mut b) = vm.native_state_mut::<crate::classes::bitmap::BitmapState>(id) {
+            } else if let Ok(b) = vm.native_state_mut::<crate::classes::bitmap::BitmapState>(id) {
                 b.pixels = px;
             }
         }
@@ -1265,7 +1254,7 @@ pub fn layer_piled_copy(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Valu
     let Some((composited, cw, ch)) = crate::classes::layer_core::render_layer_image(vm, src_id) else {
         return Err(TjsThrow::error("source layer has no image"));
     };
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     let (iw, ih, clip) = dest_image_info(&st);
     if iw <= 0 || ih <= 0 {
         return Err(TjsThrow::error("not drawable layer type"));
@@ -1286,7 +1275,6 @@ pub fn layer_piled_copy(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Valu
         sh,
     );
     st.touch_image();
-    drop(st);
     mark_render(vm);
     Ok(Value::Void)
 }
@@ -1359,7 +1347,6 @@ pub fn layer_copy_rect(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value
             }
         }
         st.touch_image();
-        drop(st);
         mark_render(vm);
         return Ok(Value::Void);
     }
@@ -1367,7 +1354,7 @@ pub fn layer_copy_rect(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value
         let spix = &src.pixels;
         let siw = src.w;
         let sih = src.h;
-        let mut st = vm.native_state_mut::<LayerState>(this)?;
+        let st = vm.native_state_mut::<LayerState>(this)?;
         let (iw, ih, clip) = dest_image_info(&st);
         if iw <= 0 || ih <= 0 {
             return Err(TjsThrow::error("not drawable layer type"));
@@ -1432,7 +1419,6 @@ pub fn layer_copy_rect(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value
             );
         }
         st.touch_image();
-        drop(st);
         mark_render(vm);
         Ok(Value::Void)
     })
@@ -1457,7 +1443,7 @@ pub fn layer_pile_rect(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value
         let spix = &src.pixels;
         let siw = src.w;
         let sih = src.h;
-        let mut st = vm.native_state_mut::<LayerState>(this)?;
+        let st = vm.native_state_mut::<LayerState>(this)?;
         let face = draw_face_of(&st);
         if face != crate::render::layer_blend::DF_ALPHA && face != crate::render::layer_blend::DF_OPAQUE {
             return Err(TjsThrow::error("not drawable face type"));
@@ -1491,7 +1477,6 @@ pub fn layer_pile_rect(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value
             hold_alpha,
         );
         st.touch_image();
-        drop(st);
         mark_render(vm);
         Ok(Value::Void)
     })
@@ -1515,7 +1500,7 @@ pub fn layer_blend_rect(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Valu
         let spix = &src.pixels;
         let siw = src.w;
         let sih = src.h;
-        let mut st = vm.native_state_mut::<LayerState>(this)?;
+        let st = vm.native_state_mut::<LayerState>(this)?;
         let face = draw_face_of(&st);
         if face != crate::render::layer_blend::DF_ALPHA && face != crate::render::layer_blend::DF_OPAQUE {
             return Err(TjsThrow::error("not drawable face type"));
@@ -1549,7 +1534,6 @@ pub fn layer_blend_rect(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Valu
             hold_alpha,
         );
         st.touch_image();
-        drop(st);
         mark_render(vm);
         Ok(Value::Void)
     })
@@ -1576,7 +1560,7 @@ pub fn layer_operate_rect(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Va
         let spix = &src.pixels;
         let siw = src.w;
         let sih = src.h;
-        let mut st = vm.native_state_mut::<LayerState>(this)?;
+        let st = vm.native_state_mut::<LayerState>(this)?;
         if st.image_width <= 0 || st.image_height <= 0 {
             return Err(TjsThrow::error("not drawable layer type"));
         }
@@ -1605,7 +1589,6 @@ pub fn layer_operate_rect(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Va
             hold_alpha,
         );
         st.touch_image();
-        drop(st);
         mark_render(vm);
         Ok(Value::Void)
     })
@@ -1621,7 +1604,7 @@ pub fn layer_copy9patch(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Valu
         let spix = &src.pixels;
         let siw = src.w;
         let sih = src.h;
-        let mut st = vm.native_state_mut::<LayerState>(this)?;
+        let st = vm.native_state_mut::<LayerState>(this)?;
         if st.image_width <= 0 || st.image_height <= 0 {
             return Err(TjsThrow::error("not drawable layer type"));
         }
@@ -1629,7 +1612,6 @@ pub fn layer_copy9patch(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Valu
         match image_ops::copy9patch(&mut st.pixels, iw, ih, spix, siw, sih) {
             Some((l, t, r, b)) => {
                 st.touch_image();
-                drop(st);
                 mark_render(vm);
                 let rect = crate::classes::bitmap::new_rect_value(vm, l, t, r, b);
                 Ok(rect)
@@ -1653,7 +1635,7 @@ fn stretch_copy_common(
         let spix = &src.pixels;
         let siw = src.w;
         let sih = src.h;
-        let mut st = vm.native_state_mut::<LayerState>(this)?;
+        let st = vm.native_state_mut::<LayerState>(this)?;
         if st.image_width <= 0 || st.image_height <= 0 {
             return Err(TjsThrow::error("not drawable layer type"));
         }
@@ -1679,7 +1661,6 @@ fn stretch_copy_common(
             hda,
         );
         st.touch_image();
-        drop(st);
         mark_render(vm);
         Ok(())
     })
@@ -1725,7 +1706,7 @@ fn stretch_pile_blend(
         let spix = &src.pixels;
         let siw = src.w;
         let sih = src.h;
-        let mut st = vm.native_state_mut::<LayerState>(this)?;
+        let st = vm.native_state_mut::<LayerState>(this)?;
         if st.image_width <= 0 || st.image_height <= 0 {
             return Err(TjsThrow::error("not drawable layer type"));
         }
@@ -1757,7 +1738,6 @@ fn stretch_pile_blend(
             hold_alpha,
         );
         st.touch_image();
-        drop(st);
         mark_render(vm);
         Ok(())
     })
@@ -1840,7 +1820,7 @@ pub fn layer_operate_stretch(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result
         let spix = &src.pixels;
         let siw = src.w;
         let sih = src.h;
-        let mut st = vm.native_state_mut::<LayerState>(this)?;
+        let st = vm.native_state_mut::<LayerState>(this)?;
         if st.image_width <= 0 || st.image_height <= 0 {
             return Err(TjsThrow::error("not drawable layer type"));
         }
@@ -1866,7 +1846,6 @@ pub fn layer_operate_stretch(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result
             hold_alpha,
         );
         st.touch_image();
-        drop(st);
         mark_render(vm);
         Ok(Value::Void)
     })
@@ -1907,7 +1886,7 @@ fn affine_dispatch(
         let spix = &src.pixels;
         let siw = src.w;
         let sih = src.h;
-        let mut st = vm.native_state_mut::<LayerState>(this)?;
+        let st = vm.native_state_mut::<LayerState>(this)?;
         if st.image_width <= 0 || st.image_height <= 0 {
             return Err(TjsThrow::error("not drawable layer type"));
         }
@@ -1931,7 +1910,6 @@ fn affine_dispatch(
             hda,
         );
         st.touch_image();
-        drop(st);
         mark_render(vm);
         Ok(())
     })
@@ -2043,7 +2021,7 @@ pub fn layer_operate_affine(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<
 pub fn layer_do_box_blur(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let hx = arg_num(args, 0, 1).max(0);
     let hy = arg_num(args, 1, 1).max(0);
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     let iw = st.image_width.max(0) as usize;
     let ih = st.image_height.max(0) as usize;
     if iw == 0 || ih == 0 {
@@ -2051,7 +2029,6 @@ pub fn layer_do_box_blur(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Val
     }
     image_ops::box_blur(&mut st.pixels, iw, ih, hx, hy);
     st.touch_image();
-    drop(st);
     mark_render(vm);
     Ok(Value::Void)
 }
@@ -2090,7 +2067,7 @@ pub fn layer_adjust_gamma(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Va
     if args.len() >= 9 && !args[8].is_void() {
         b.2 = tjs2::ops::to_real(&args[8]);
     }
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     let iw = st.image_width.max(0) as usize;
     let ih = st.image_height.max(0) as usize;
     if iw == 0 || ih == 0 {
@@ -2098,25 +2075,23 @@ pub fn layer_adjust_gamma(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Va
     }
     image_ops::adjust_gamma(&mut st.pixels, iw, ih, r, g, b);
     st.touch_image();
-    drop(st);
     mark_render(vm);
     Ok(Value::Void)
 }
 
 pub fn layer_do_gray_scale(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     if st.image_width <= 0 || st.image_height <= 0 {
         return Err(TjsThrow::error("not drawable layer type"));
     }
     image_ops::grayscale(&mut st.pixels);
     st.touch_image();
-    drop(st);
     mark_render(vm);
     Ok(Value::Void)
 }
 
 pub fn layer_flip_lr(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     let iw = st.image_width.max(0) as usize;
     let ih = st.image_height.max(0) as usize;
     if iw == 0 || ih == 0 {
@@ -2124,13 +2099,12 @@ pub fn layer_flip_lr(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value,
     }
     image_ops::flip_lr(&mut st.pixels, iw, ih);
     st.touch_image();
-    drop(st);
     mark_render(vm);
     Ok(Value::Void)
 }
 
 pub fn layer_flip_ud(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     let iw = st.image_width.max(0) as usize;
     let ih = st.image_height.max(0) as usize;
     if iw == 0 || ih == 0 {
@@ -2138,7 +2112,6 @@ pub fn layer_flip_ud(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value,
     }
     image_ops::flip_ud(&mut st.pixels, iw, ih);
     st.touch_image();
-    drop(st);
     mark_render(vm);
     Ok(Value::Void)
 }
@@ -2148,7 +2121,7 @@ pub fn layer_convert_type(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Va
         return Err(TjsThrow::error("too few arguments"));
     }
     let fromtype = arg_i64(args, 0);
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     let draw_face = draw_face_of(&st);
     if draw_face == crate::render::layer_blend::DF_ADDALPHA && fromtype == crate::render::layer_blend::DF_ALPHA {
         crate::render::layer_blend::convert_alpha_to_add_alpha(&mut st.pixels);
@@ -2162,7 +2135,6 @@ pub fn layer_convert_type(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Va
         ));
     }
     st.touch_image();
-    drop(st);
     mark_render(vm);
     Ok(Value::Void)
 }
@@ -2174,7 +2146,7 @@ pub fn layer_update(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, T
     if !args.is_empty() && args.len() < 4 {
         return Err(TjsThrow::error("too few arguments"));
     }
-    if let Ok(mut st) = vm.native_state_mut::<LayerState>(this) {
+    if let Ok(st) = vm.native_state_mut::<LayerState>(this) {
         st.call_on_paint = true;
     }
     mark_render(vm);
@@ -2185,18 +2157,13 @@ pub fn layer_update(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, T
 // Ordering / tree
 // ---------------------------------------------------------------------------
 
-fn sibling_index(vm: &Vm, this: ObjId) -> Option<(Option<ObjId>, Option<ObjId>, i64)> {
-    let st = vm.native_state::<LayerState>(this).ok()?;
-    Some((st.parent, st.window, 0))
-}
-
 fn set_order_index(vm: &mut Vm, this: ObjId, index: i64) -> Result<(), TjsThrow> {
     let (parent, window) = {
         let st = vm.native_state::<LayerState>(this)?;
         (st.parent, st.window)
     };
     if let Some(pid) = parent {
-        let mut pst = vm.native_state_mut::<LayerState>(pid)?;
+        let pst = vm.native_state_mut::<LayerState>(pid)?;
         if pst.absolute_order_mode {
             pst.absolute_order_mode = false;
         }
@@ -2375,7 +2342,7 @@ pub fn layer_focus_next(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Val
 pub fn get_prev_focusable(vm: &mut Vm, this: ObjId) -> Result<Option<ObjId>, TjsThrow> {
     let cand = get_prev_focusable_candidate(vm, this);
     {
-        let mut st = vm.native_state_mut::<LayerState>(this)?;
+        let st = vm.native_state_mut::<LayerState>(this)?;
         st.focus_work_layer = cand;
     }
     let arg0 = cand.map(Value::Object).unwrap_or(Value::Void);
@@ -2390,7 +2357,7 @@ pub fn get_prev_focusable(vm: &mut Vm, this: ObjId) -> Result<Option<ObjId>, Tjs
 pub fn get_next_focusable(vm: &mut Vm, this: ObjId) -> Result<Option<ObjId>, TjsThrow> {
     let cand = get_next_focusable_candidate(vm, this);
     {
-        let mut st = vm.native_state_mut::<LayerState>(this)?;
+        let st = vm.native_state_mut::<LayerState>(this)?;
         st.focus_work_layer = cand;
     }
     let arg0 = cand.map(Value::Object).unwrap_or(Value::Void);
@@ -2416,7 +2383,7 @@ pub fn layer_set_attention_pos(vm: &mut Vm, this: ObjId, args: &[Value]) -> Resu
     if args.len() < 2 {
         return Err(TjsThrow::error("too few arguments"));
     }
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     st.attention_left = arg_i64(args, 0);
     st.attention_top = arg_i64(args, 1);
     Ok(Value::Void)
@@ -2439,7 +2406,7 @@ pub fn layer_set_cursor_pos(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<
 
 pub fn layer_release_capture(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
     if let Some(win) = vm.native_state::<LayerState>(this)?.window {
-        if let Ok(mut ws) = vm.native_state_mut::<WindowState>(win) {
+        if let Ok(ws) = vm.native_state_mut::<WindowState>(win) {
             if ws.capture_layer == Some(this) {
                 ws.capture_layer = None;
             }
@@ -2459,7 +2426,7 @@ pub fn layer_release_touch_capture(vm: &mut Vm, this: ObjId, args: &[Value]) -> 
         st.touch_capture.retain(|x| *x != id);
     }
     if let Some(win) = vm.native_state::<LayerState>(this)?.window {
-        if let Ok(mut ws) = vm.native_state_mut::<WindowState>(win) {
+        if let Ok(ws) = vm.native_state_mut::<WindowState>(win) {
             ws.touch_capture.retain(|(_, l)| *l != this);
         }
     }
@@ -2550,7 +2517,7 @@ pub fn layer_begin_transition(vm: &mut Vm, this: ObjId, args: &[Value]) -> Resul
         None => 0,
     };
     {
-        let mut st = vm.native_state_mut::<LayerState>(this)?;
+        let st = vm.native_state_mut::<LayerState>(this)?;
         st.transition = Some(LayerTransition {
             method: provider.name().to_string(),
             src,
@@ -2598,7 +2565,7 @@ pub fn layer_assign_images(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<V
         return Err(TjsThrow::error("please specify a layer"));
     };
     let src_state = vm.native_state::<LayerState>(src)?.clone();
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     st.pixels = src_state.pixels;
     st.image_width = src_state.image_width;
     st.image_height = src_state.image_height;
@@ -2611,7 +2578,6 @@ pub fn layer_assign_images(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<V
         st.apply_image_size(st.image_width, st.image_height);
     }
     st.clip_enabled = false;
-    drop(st);
     mark_render(vm);
     Ok(Value::Void)
 }
@@ -2655,7 +2621,7 @@ pub fn layer_copy_to_bitmap(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<
     if vm.native_state::<crate::classes::bitmap::BitmapState>(bid).is_err() {
         return Err(TjsThrow::error("invalid parameter"));
     }
-    let mut bs = vm.native_state_mut::<crate::classes::bitmap::BitmapState>(bid)?;
+    let bs = vm.native_state_mut::<crate::classes::bitmap::BitmapState>(bid)?;
     bs.width = w;
     bs.height = h;
     bs.pixels = px;
@@ -2671,13 +2637,12 @@ pub fn layer_copy_from_bitmap(vm: &mut Vm, this: ObjId, args: &[Value]) -> Resul
             .map_err(|_| TjsThrow::error("invalid parameter"))?;
         (bs.pixels.clone(), bs.width, bs.height)
     };
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     if st.image_width != w || st.image_height != h {
         return Err(TjsThrow::error("destination layer image size mismatch"));
     }
     st.pixels = px;
     st.touch_image();
-    drop(st);
     mark_render(vm);
     Ok(Value::Void)
 }
@@ -2911,7 +2876,7 @@ pub fn new_default_font_value(vm: &mut Vm) -> Result<Value, TjsThrow> {
     if let Some(h) = host_handle(vm) {
         let face = h.borrow().default_face.clone();
         if let Some(face) = face {
-            if let Ok(mut fst) = vm.native_state_mut::<crate::classes::font::FontState>(f) {
+            if let Ok(fst) = vm.native_state_mut::<crate::classes::font::FontState>(f) {
                 if fst.face.is_empty() {
                     fst.face = face;
                 }

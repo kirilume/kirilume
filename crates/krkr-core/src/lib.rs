@@ -7,6 +7,9 @@
 //! * [`classes`] — native class bindings (`System`, `Layer`, `Window`, ...);
 //! * [`render`] — software blitting/compositing, transitions and GPU presentation.
 
+// Module `main` mirrors the reference krkr layout (`krkr_core::main::*`).
+#![allow(special_module_name)]
+
 pub mod classes;
 pub mod filesystem;
 pub mod main;

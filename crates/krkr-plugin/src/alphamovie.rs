@@ -9,7 +9,6 @@ use std::sync::OnceLock;
 
 use flate2::read::ZlibDecoder;
 use krkr_core::classes::layer_core::LayerState;
-use krkr_core::main::host::host_handle;
 use krkr_core::main::{PluginContext, PluginDef};
 use tjs2::{native_class, NativeState, ObjId, TjsThrow, Value, Vm};
 
@@ -776,7 +775,7 @@ fn am_show_next_image(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value,
     };
     if let Some(lid) = layer_id {
         if sw > 0 && sh > 0 && bmp.len() == sw * sh * 4 {
-            if let Ok(mut ls) = vm.native_state_mut::<LayerState>(lid) {
+            if let Ok(ls) = vm.native_state_mut::<LayerState>(lid) {
                 if ls.image_width != sw as i64 || ls.image_height != sh as i64 {
                     ls.resize_image(sw as i64, sh as i64);
                 }

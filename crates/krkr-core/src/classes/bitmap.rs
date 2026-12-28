@@ -27,7 +27,7 @@ impl tjs2::NativeState for BitmapState {}
 
 fn bitmap_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     if args.is_empty() {
-        let mut st = vm.native_state_mut::<BitmapState>(this)?;
+        let st = vm.native_state_mut::<BitmapState>(this)?;
         st.bpp = 32;
         return Ok(Value::Void);
     }
@@ -38,7 +38,7 @@ fn bitmap_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, T
     let w = arg_i64(args, 0).max(0);
     let h = arg_i64(args, 1).max(0);
     let bpp = arg_num(args, 2, 32);
-    let mut st = vm.native_state_mut::<BitmapState>(this)?;
+    let st = vm.native_state_mut::<BitmapState>(this)?;
     st.width = w;
     st.height = h;
     st.bpp = bpp;
@@ -55,7 +55,7 @@ fn bitmap_get_width(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 }
 fn bitmap_set_width(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let w = tjs2::ops::to_integer(&val).max(0);
-    let mut st = vm.native_state_mut::<BitmapState>(this)?;
+    let st = vm.native_state_mut::<BitmapState>(this)?;
     if st.width == w {
         return Ok(());
     }
@@ -81,7 +81,7 @@ fn bitmap_get_height(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 }
 fn bitmap_set_height(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let h = tjs2::ops::to_integer(&val).max(0);
-    let mut st = vm.native_state_mut::<BitmapState>(this)?;
+    let st = vm.native_state_mut::<BitmapState>(this)?;
     if st.height == h {
         return Ok(());
     }
@@ -108,7 +108,7 @@ fn bitmap_load_impl(vm: &mut Vm, this: ObjId, name: &str, key: i64) -> Result<Va
     let w = img.width as i64;
     let h = img.height as i64;
     {
-        let mut st = vm.native_state_mut::<BitmapState>(this)?;
+        let st = vm.native_state_mut::<BitmapState>(this)?;
         st.width = w;
         st.height = h;
         st.pixels = img.pixels;
@@ -230,7 +230,7 @@ fn bitmap_set_size(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tj
     }
     let w = arg_i64(args, 0).max(0);
     let h = arg_i64(args, 1).max(0);
-    let mut st = vm.native_state_mut::<BitmapState>(this)?;
+    let st = vm.native_state_mut::<BitmapState>(this)?;
     st.width = w;
     st.height = h;
     st.pixels = vec![0u8; (w * h * 4) as usize];
@@ -250,7 +250,7 @@ fn bitmap_copy_from(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, T
             .map_err(|_| TjsThrow::error("invalid parameter"))?;
         (s.pixels.clone(), s.width, s.height)
     };
-    let mut st = vm.native_state_mut::<BitmapState>(this)?;
+    let st = vm.native_state_mut::<BitmapState>(this)?;
     st.width = w;
     st.height = h;
     st.pixels = px;
@@ -272,7 +272,7 @@ fn bitmap_save(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThr
         (st.pixels.clone(), st.width as u32, st.height as u32)
     };
     let data = encode_bitmap(&px, w, h, &typ)?;
-    let hd = host_handle(vm).ok_or_else(|| TjsThrow::error("host not available"))?;
+    let _hd = host_handle(vm).ok_or_else(|| TjsThrow::error("host not available"))?;
     crate::main::plugin::storage_write_vm(vm, &name, &data).map_err(TjsThrow::error)?;
     Ok(Value::Void)
 }
@@ -370,7 +370,7 @@ fn bitmap_set_pixel(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, T
     let x = arg_i64(args, 0);
     let y = arg_i64(args, 1);
     let color = arg_i64(args, 2) as u32;
-    let mut st = vm.native_state_mut::<BitmapState>(this)?;
+    let st = vm.native_state_mut::<BitmapState>(this)?;
     if x < 0 || y < 0 || x >= st.width || y >= st.height {
         return Err(TjsThrow::error("out of rectangle"));
     }
@@ -404,7 +404,7 @@ fn bitmap_set_mask_pixel(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Val
     let x = arg_i64(args, 0);
     let y = arg_i64(args, 1);
     let mask = arg_i64(args, 2);
-    let mut st = vm.native_state_mut::<BitmapState>(this)?;
+    let st = vm.native_state_mut::<BitmapState>(this)?;
     if x < 0 || y < 0 || x >= st.width || y >= st.height {
         return Err(TjsThrow::error("out of rectangle"));
     }
@@ -413,14 +413,6 @@ fn bitmap_set_mask_pixel(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Val
         st.pixels[i] = (mask & 0xff) as u8;
     }
     Ok(Value::Void)
-}
-
-fn bitmap_get_independent(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
-    Ok(Value::bool(vm.native_state::<BitmapState>(this)?.independent))
-}
-fn bitmap_set_independent(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
-    vm.native_state_mut::<BitmapState>(this)?.independent = tjs2::ops::truthy(&val);
-    Ok(())
 }
 
 fn bitmap_get_buffer(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
@@ -537,7 +529,7 @@ fn rect_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tjs
     let t = arg_i64(args, 1);
     let r = if args.len() >= 3 { arg_i64(args, 2) } else { l };
     let b = if args.len() >= 4 { arg_i64(args, 3) } else { t };
-    let mut st = vm.native_state_mut::<RectState>(this)?;
+    let st = vm.native_state_mut::<RectState>(this)?;
     st.left = l;
     st.top = t;
     st.right = r;
@@ -665,7 +657,7 @@ fn rect_clip(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow
     let Some(src) = args.first().and_then(|v| rect_of(vm, v)) else {
         return Ok(Value::Integer(0));
     };
-    let mut st = vm.native_state_mut::<RectState>(this)?;
+    let st = vm.native_state_mut::<RectState>(this)?;
     let nl = st.left.max(src.left);
     let nt = st.top.max(src.top);
     let nr = st.right.min(src.right);
@@ -688,7 +680,7 @@ fn rect_union(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThro
     let Some(src) = args.first().and_then(|v| rect_of(vm, v)) else {
         return Ok(Value::Integer(0));
     };
-    let mut st = vm.native_state_mut::<RectState>(this)?;
+    let st = vm.native_state_mut::<RectState>(this)?;
     let empty_self = st.left >= st.right || st.top >= st.bottom;
     let empty_src = src.left >= src.right || src.top >= src.bottom;
     if empty_self && empty_src {
@@ -807,7 +799,7 @@ fn if_target(vm: &Vm, v: &Value) -> Result<(ObjId, Vec<u8>, i64, i64), TjsThrow>
 }
 
 fn if_write(vm: &mut Vm, id: ObjId, px: Vec<u8>) {
-    if let Ok(mut st) = vm.native_state_mut::<BitmapState>(id) {
+    if let Ok(st) = vm.native_state_mut::<BitmapState>(id) {
         st.pixels = px;
     }
 }
@@ -826,9 +818,9 @@ fn if_operate_affine(vm: &mut Vm, _this: ObjId, args: &[Value]) -> Result<Value,
     let (did, mut dpx, dw, dh) = if_target(vm, &arg(args, 0))?;
     let (_sid, spx, sw, sh) = if_target(vm, &arg(args, 1))?;
     let a = arg_real(args, 2, 0.0);
-    let b = arg_real(args, 3, 0.0);
-    let c = arg_real(args, 8, 0.0);
-    let d = arg_real(args, 7, 0.0);
+    let _b = arg_real(args, 3, 0.0);
+    let _c = arg_real(args, 8, 0.0);
+    let _d = arg_real(args, 7, 0.0);
     let e = arg_real(args, 7, 0.0);
     let _ = (e,);
     // x0/a, y0/b, x1/c, y1/d, x2/tx, y2/ty

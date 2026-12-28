@@ -23,6 +23,8 @@ use tjs2::{
 
 macro_rules! int_const {
     ($f:ident, $v:expr) => {
+        // Names intentionally mirror the Win32Dialog c_* constants.
+        #[allow(non_snake_case)]
         fn $f(_vm: &mut Vm, _this: ObjId) -> Result<Value, TjsThrow> {
             Ok(Value::Integer($v))
         }
@@ -31,6 +33,7 @@ macro_rules! int_const {
 
 macro_rules! str_const {
     ($f:ident, $v:expr) => {
+        #[allow(non_snake_case)]
         fn $f(_vm: &mut Vm, _this: ObjId) -> Result<Value, TjsThrow> {
             Ok(Value::string($v))
         }
@@ -1102,7 +1105,6 @@ str_const!(c_HOTKEY, "msctls_hotkey32");
 // ---------------------------------------------------------------------------
 
 const WM_INITDIALOG: i64 = 0x0110;
-const WM_COMMAND: u32 = 0x0111;
 
 const MB_OK: i64 = 0x0000;
 const MB_OKCANCEL: i64 = 0x0001;
@@ -2045,7 +2047,7 @@ fn dialog_run_form(vm: &mut Vm, this: ObjId) -> Result<i64, TjsThrow> {
             result_id = buttons[idx].0;
         }
     }
-    let mut st = vm.native_state_mut::<Win32DialogState>(this)?;
+    let st = vm.native_state_mut::<Win32DialogState>(this)?;
     st.items = items;
     Ok(result_id)
 }
@@ -2065,7 +2067,7 @@ fn dialog_open_impl(vm: &mut Vm, this: ObjId) -> Result<i64, TjsThrow> {
         ],
     );
     {
-        let mut st = vm.native_state_mut::<Win32DialogState>(this)?;
+        let st = vm.native_state_mut::<Win32DialogState>(this)?;
         st.win_w = st.dlg_cx;
         st.win_h = st.dlg_cy;
         if st.modeless {
@@ -2076,7 +2078,7 @@ fn dialog_open_impl(vm: &mut Vm, this: ObjId) -> Result<i64, TjsThrow> {
     }
     let result_id = dialog_run_form(vm, this)?;
     {
-        let mut st = vm.native_state_mut::<Win32DialogState>(this)?;
+        let st = vm.native_state_mut::<Win32DialogState>(this)?;
         st.result_id = result_id;
         st.opened = true;
     }
@@ -2111,7 +2113,7 @@ fn dialog_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, T
         return Err(TjsThrow::error("Invalid argument count"));
     }
     let owner = args.first().and_then(|v| v.as_object());
-    let mut st = vm.native_state_mut::<Win32DialogState>(this)?;
+    let st = vm.native_state_mut::<Win32DialogState>(this)?;
     if let Some(o) = owner {
         st.owner = Some(o);
     }
@@ -2149,7 +2151,7 @@ fn dialog_make_template(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Valu
             map.insert(it.id, i);
         }
     }
-    let mut st = vm.native_state_mut::<Win32DialogState>(this)?;
+    let st = vm.native_state_mut::<Win32DialogState>(this)?;
     st.title = title;
     st.dlg_cx = cx;
     st.dlg_cy = cy;
@@ -2166,7 +2168,7 @@ fn dialog_open(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsTh
 
 fn dialog_close(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let id = arg_int(args, 0, 0);
-    let mut st = vm.native_state_mut::<Win32DialogState>(this)?;
+    let st = vm.native_state_mut::<Win32DialogState>(this)?;
     if !st.opened {
         return Ok(Value::Integer(0));
     }
@@ -2216,7 +2218,7 @@ fn dialog_set_item_long(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Valu
     let id = arg_int(args, 0, 0);
     let index = arg_int(args, 1, 0);
     let value = arg_int(args, 2, 0);
-    let mut st = vm.native_state_mut::<Win32DialogState>(this)?;
+    let st = vm.native_state_mut::<Win32DialogState>(this)?;
     let Some(item) = st.find_item_mut(id) else {
         return Ok(Value::Integer(0));
     };
@@ -2243,7 +2245,7 @@ fn dialog_get_item_int(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value
 fn dialog_set_item_int(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let id = arg_int(args, 0, 0);
     let value = arg_int(args, 1, 0);
-    let mut st = vm.native_state_mut::<Win32DialogState>(this)?;
+    let st = vm.native_state_mut::<Win32DialogState>(this)?;
     if let Some(item) = st.find_item_mut(id) {
         item.text = value.to_string();
     }
@@ -2265,7 +2267,7 @@ fn dialog_get_item_text(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Valu
 fn dialog_set_item_text(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let id = arg_int(args, 0, 0);
     let text = arg_string(args, 1);
-    let mut st = vm.native_state_mut::<Win32DialogState>(this)?;
+    let st = vm.native_state_mut::<Win32DialogState>(this)?;
     if id == 0 {
         st.title = text;
     } else if let Some(item) = st.find_item_mut(id) {
@@ -2277,7 +2279,7 @@ fn dialog_set_item_text(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Valu
 fn dialog_set_item_enabled(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let id = arg_int(args, 0, 0);
     let en = arg_bool(args, 1);
-    let mut st = vm.native_state_mut::<Win32DialogState>(this)?;
+    let st = vm.native_state_mut::<Win32DialogState>(this)?;
     if let Some(item) = st.find_item_mut(id) {
         item.enabled = en;
     }
@@ -2296,7 +2298,7 @@ fn dialog_set_item_pos(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value
     let id = arg_int(args, 0, 0);
     let x = arg_int(args, 1, 0);
     let y = arg_int(args, 2, 0);
-    let mut st = vm.native_state_mut::<Win32DialogState>(this)?;
+    let st = vm.native_state_mut::<Win32DialogState>(this)?;
     if let Some(item) = st.find_item_mut(id) {
         item.x = x;
         item.y = y;
@@ -2308,7 +2310,7 @@ fn dialog_set_item_size(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Valu
     let id = arg_int(args, 0, 0);
     let w = arg_int(args, 1, 0);
     let h = arg_int(args, 2, 0);
-    let mut st = vm.native_state_mut::<Win32DialogState>(this)?;
+    let st = vm.native_state_mut::<Win32DialogState>(this)?;
     if let Some(item) = st.find_item_mut(id) {
         item.cx = w;
         item.cy = h;
@@ -2360,7 +2362,7 @@ fn dialog_send_item_message(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<
         Some(v) if !v.is_void() => (false, String::new(), tjs2::ops::to_integer(v)),
         _ => (false, String::new(), 0),
     };
-    let mut st = vm.native_state_mut::<Win32DialogState>(this)?;
+    let st = vm.native_state_mut::<Win32DialogState>(this)?;
     let Some(item) = st.find_item_mut(id) else {
         // Missing items still answer queries with defaults, writes are no-ops.
         return Ok(Value::Integer(match msg {
@@ -2438,7 +2440,7 @@ fn dialog_map_rect(vm: &mut Vm, _this: ObjId, args: &[Value]) -> Result<Value, T
 fn dialog_set_pos(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let x = arg_int(args, 0, 0);
     let y = arg_int(args, 1, 0);
-    let mut st = vm.native_state_mut::<Win32DialogState>(this)?;
+    let st = vm.native_state_mut::<Win32DialogState>(this)?;
     st.win_x = x;
     st.win_y = y;
     Ok(Value::Void)
@@ -2447,7 +2449,7 @@ fn dialog_set_pos(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tjs
 fn dialog_set_size(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let w = arg_int(args, 0, 0);
     let h = arg_int(args, 1, 0);
-    let mut st = vm.native_state_mut::<Win32DialogState>(this)?;
+    let st = vm.native_state_mut::<Win32DialogState>(this)?;
     st.win_w = w;
     st.win_h = h;
     Ok(Value::Void)
@@ -2514,7 +2516,7 @@ fn dialog_get_icon(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 }
 
 fn dialog_set_icon(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
-    let mut st = vm.native_state_mut::<Win32DialogState>(this)?;
+    let st = vm.native_state_mut::<Win32DialogState>(this)?;
     st.icon_bitmap = match val {
         Value::Void | Value::Null => None,
         v => Some(v),
@@ -2551,7 +2553,7 @@ fn dialog_open_progress(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Valu
         return Err(TjsThrow::error("Invalid argument count"));
     }
     {
-        let mut st = vm.native_state_mut::<Win32DialogState>(this)?;
+        let st = vm.native_state_mut::<Win32DialogState>(this)?;
         st.objthis = Some(this);
         st.progress_mode = true;
         st.progress_value = 0.0;
@@ -2593,7 +2595,7 @@ fn dialog_set_scroll_info(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Va
     }
     let id = arg_int(args, 0, 0);
     let pos = arg_int(args, 1, 0);
-    let mut st = vm.native_state_mut::<Win32DialogState>(this)?;
+    let st = vm.native_state_mut::<Win32DialogState>(this)?;
     if let Some(item) = st.find_item_mut(id) {
         item.check = pos;
     }
@@ -2603,7 +2605,7 @@ fn dialog_set_scroll_info(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Va
 fn dialog_insert_tab(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let text = arg_string(args, 2);
     let pos = args.get(1);
-    let mut st = vm.native_state_mut::<Win32DialogState>(this)?;
+    let st = vm.native_state_mut::<Win32DialogState>(this)?;
     let mut at = match pos {
         Some(Value::Void) | Some(Value::Null) | None => 0,
         Some(v) => tjs2::ops::to_integer(v),
@@ -2617,7 +2619,7 @@ fn dialog_insert_tab(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, 
 
 fn dialog_delete_tab(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let at = arg_int(args, 1, 0);
-    let mut st = vm.native_state_mut::<Win32DialogState>(this)?;
+    let st = vm.native_state_mut::<Win32DialogState>(this)?;
     if at >= 0 && (at as usize) < st.tabs.len() {
         st.tabs.remove(at as usize);
     }
@@ -2625,7 +2627,7 @@ fn dialog_delete_tab(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, 
 }
 
 fn dialog_delete_all_tabs(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
-    let mut st = vm.native_state_mut::<Win32DialogState>(this)?;
+    let st = vm.native_state_mut::<Win32DialogState>(this)?;
     st.tabs.clear();
     st.cur_tab = 0;
     Ok(Value::Integer(0))
@@ -2808,7 +2810,7 @@ fn header_store(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsTh
     let cx = prop_int(vm, obj, "cx", 0);
     let cy = prop_int(vm, obj, "cy", 0);
     let point_size = prop_int(vm, obj, "pointSize", 9);
-    let mut st = vm.native_state_mut::<HeaderState>(this)?;
+    let st = vm.native_state_mut::<HeaderState>(this)?;
     st.title = title;
     st.cx = cx;
     st.cy = cy;
@@ -2877,7 +2879,7 @@ fn blob_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tjs
     if size > (1usize << 30) {
         return Err(TjsThrow::error("blob too large"));
     }
-    let mut st = vm.native_state_mut::<BlobState>(this)?;
+    let st = vm.native_state_mut::<BlobState>(this)?;
     st.mem = BlobMem::Owned(vec![0u8; size]);
     Ok(Value::Void)
 }

@@ -22,7 +22,7 @@ use krkr_core::render::layer_blend::{
 };
 use krkr_core::render::stretch_blit;
 use tjs2::{
-    native_class, MemberFlags, NativeGetterFn, NativeMemberDef, NativeMemberKind, NativeState,
+    native_class, MemberFlags, NativeMemberDef, NativeMemberKind, NativeState,
     ObjId, ScriptObject, TjsThrow, Value, Vm,
 };
 
@@ -138,7 +138,7 @@ fn d2d_try_refresh_zoom_view(vm: &mut Vm, win: ObjId, dev: ObjId) {
         Err(_) => return,
     };
     let pending = match vm.native_state_mut::<D2DState>(dev) {
-        Ok(mut st) => {
+        Ok(st) => {
             if !st.zoom_probe_valid
                 || st.last_full_screen != full
                 || st.last_zoom_num != numer
@@ -174,7 +174,7 @@ fn d2d_try_refresh_zoom_view(vm: &mut Vm, win: ObjId, dev: ObjId) {
         Some(zv) => vm.invoke_member(zv, "resetScreenRect", Vec::new()).is_ok(),
         None => false,
     };
-    if let Ok(mut st) = vm.native_state_mut::<D2DState>(dev) {
+    if let Ok(st) = vm.native_state_mut::<D2DState>(dev) {
         st.refreshing_zoom = false;
         if zoom_view.is_some() {
             st.pending_zoom_refresh = false;
@@ -193,7 +193,7 @@ fn d2d_try_refresh_zoom_view(vm: &mut Vm, win: ObjId, dev: ObjId) {
 }
 
 fn d2d_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
-    let mut st = vm.native_state_mut::<D2DState>(this)?;
+    let st = vm.native_state_mut::<D2DState>(this)?;
     *st = D2DState::default();
     if args.len() >= 2 {
         let w = arg_i64(args, 0);
@@ -221,7 +221,7 @@ fn d2d_set_height(vm: &mut Vm, this: ObjId, v: Value) -> Result<(), TjsThrow> {
     Ok(())
 }
 fn d2d_set_size(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
-    let mut st = vm.native_state_mut::<D2DState>(this)?;
+    let st = vm.native_state_mut::<D2DState>(this)?;
     if args.len() >= 2 {
         let w = arg_i64(args, 0);
         let h = arg_i64(args, 1);
@@ -276,7 +276,7 @@ fn d2d_set_screen_rect(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value
         let w = arg_i64(args, 2);
         let h = arg_i64(args, 3);
         if w > 0 && h > 0 {
-            let mut st = vm.native_state_mut::<D2DState>(this)?;
+            let st = vm.native_state_mut::<D2DState>(this)?;
             st.width = w;
             st.height = h;
         }
@@ -289,7 +289,7 @@ fn d2d_set_primary_size(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Valu
         let w = arg_i64(args, 0);
         let h = arg_i64(args, 1);
         if w > 0 && h > 0 {
-            let mut st = vm.native_state_mut::<D2DState>(this)?;
+            let st = vm.native_state_mut::<D2DState>(this)?;
             st.width = w;
             st.height = h;
         }
@@ -298,10 +298,9 @@ fn d2d_set_primary_size(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Valu
     Ok(Value::Void)
 }
 fn d2d_set_offset(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
-    let mut st = vm.native_state_mut::<D2DState>(this)?;
+    let st = vm.native_state_mut::<D2DState>(this)?;
     st.offset_x = arg_i64(args, 0);
     st.offset_y = arg_i64(args, 1);
-    drop(st);
     mark_render(vm);
     Ok(Value::Void)
 }
@@ -792,7 +791,7 @@ fn d2d_ops_matches(vm: &Vm, dev: ObjId) -> bool {
 }
 
 fn d2d_attach_window(vm: &mut Vm, dev: ObjId, win: ObjId, attach: bool) {
-    if let Ok(mut st) = vm.native_state_mut::<D2DState>(dev) {
+    if let Ok(st) = vm.native_state_mut::<D2DState>(dev) {
         if attach {
             st.window = Some(win);
         } else if st.window == Some(win) {

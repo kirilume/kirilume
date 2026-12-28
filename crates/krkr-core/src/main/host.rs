@@ -258,7 +258,7 @@ impl Host {
         .with_data_path(data_path)
     }
 
-    fn with_data_path(mut self, _data_path: String) -> Self {
+    fn with_data_path(self, _data_path: String) -> Self {
         self
     }
 

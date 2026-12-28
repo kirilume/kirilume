@@ -3,7 +3,7 @@
 use tjs2::{native_class, ObjId, TjsThrow, Value, Vm};
 
 use crate::classes::window::{invoke_action, WindowState};
-use crate::main::host::{arg, arg_i64, arg_str};
+use crate::main::host::{arg_i64, arg_str};
 
 #[derive(Clone)]
 pub struct MenuItemState {
@@ -71,7 +71,7 @@ fn menu_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tjs
         caption = arg_str(args, 1);
     }
     {
-        let mut st = vm.native_state_mut::<MenuItemState>(this)?;
+        let st = vm.native_state_mut::<MenuItemState>(this)?;
         st.window = win;
         st.caption = caption;
     }
@@ -108,7 +108,7 @@ fn menu_get_checked(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 fn menu_set_checked(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let b = tjs2::ops::truthy(&val);
     let (parent, group, radio) = {
-        let mut st = vm.native_state_mut::<MenuItemState>(this)?;
+        let st = vm.native_state_mut::<MenuItemState>(this)?;
         st.checked = b;
         (st.parent, st.group, st.radio)
     };
@@ -121,7 +121,7 @@ fn menu_set_checked(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow
                 .unwrap_or_default();
             for s in siblings {
                 if s != this {
-                    if let Ok(mut ss) = vm.native_state_mut::<MenuItemState>(s) {
+                    if let Ok(ss) = vm.native_state_mut::<MenuItemState>(s) {
                         if ss.group == group {
                             ss.checked = false;
                         }
@@ -218,7 +218,7 @@ fn menu_set_index(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> 
     let idx = tjs2::ops::to_integer(&val);
     let parent = vm.native_state::<MenuItemState>(this)?.parent;
     if let Some(pid) = parent {
-        let mut pst = vm.native_state_mut::<MenuItemState>(pid)?;
+        let pst = vm.native_state_mut::<MenuItemState>(pid)?;
         if let Some(pos) = pst.children.iter().position(|x| *x == this) {
             pst.children.remove(pos);
             let len = pst.children.len() as i64;
@@ -228,7 +228,7 @@ fn menu_set_index(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> 
     Ok(())
 }
 
-fn menu_get_dummy_zero(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
+fn menu_get_dummy_zero(_vm: &mut Vm, _this: ObjId) -> Result<Value, TjsThrow> {
     Ok(Value::Integer(0))
 }
 
@@ -245,7 +245,7 @@ fn menu_add(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow>
     // detach from old parent
     let old_parent = vm.native_state::<MenuItemState>(item)?.parent;
     if let Some(op) = old_parent {
-        if let Ok(mut pst) = vm.native_state_mut::<MenuItemState>(op) {
+        if let Ok(pst) = vm.native_state_mut::<MenuItemState>(op) {
             pst.children.retain(|x| *x != item);
         }
     }
@@ -254,10 +254,10 @@ fn menu_add(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow>
         st.window
     };
     {
-        let mut pst = vm.native_state_mut::<MenuItemState>(this)?;
+        let pst = vm.native_state_mut::<MenuItemState>(this)?;
         pst.children.push(item);
     }
-    if let Ok(mut ist) = vm.native_state_mut::<MenuItemState>(item) {
+    if let Ok(ist) = vm.native_state_mut::<MenuItemState>(item) {
         ist.parent = Some(this);
         if ist.window.is_none() {
             ist.window = win;
@@ -279,18 +279,18 @@ fn menu_insert(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThr
     }
     let old_parent = vm.native_state::<MenuItemState>(item)?.parent;
     if let Some(op) = old_parent {
-        if let Ok(mut pst) = vm.native_state_mut::<MenuItemState>(op) {
+        if let Ok(pst) = vm.native_state_mut::<MenuItemState>(op) {
             pst.children.retain(|x| *x != item);
         }
     }
     let win = vm.native_state::<MenuItemState>(this)?.window;
     {
-        let mut pst = vm.native_state_mut::<MenuItemState>(this)?;
+        let pst = vm.native_state_mut::<MenuItemState>(this)?;
         let len = pst.children.len() as i64;
         let idx = index.clamp(0, len) as usize;
         pst.children.insert(idx, item);
     }
-    if let Ok(mut ist) = vm.native_state_mut::<MenuItemState>(item) {
+    if let Ok(ist) = vm.native_state_mut::<MenuItemState>(item) {
         ist.parent = Some(this);
         if ist.window.is_none() {
             ist.window = win;
@@ -307,7 +307,7 @@ fn menu_remove(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThr
         .as_object()
         .ok_or_else(|| TjsThrow::error("please specify a MenuItem"))?;
     let found = {
-        let mut pst = vm.native_state_mut::<MenuItemState>(this)?;
+        let pst = vm.native_state_mut::<MenuItemState>(this)?;
         let before = pst.children.len();
         pst.children.retain(|x| *x != item);
         pst.children.len() != before
@@ -315,7 +315,7 @@ fn menu_remove(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThr
     if !found {
         return Err(TjsThrow::error("not a child MenuItem"));
     }
-    if let Ok(mut ist) = vm.native_state_mut::<MenuItemState>(item) {
+    if let Ok(ist) = vm.native_state_mut::<MenuItemState>(item) {
         if ist.parent == Some(this) {
             ist.parent = None;
         }

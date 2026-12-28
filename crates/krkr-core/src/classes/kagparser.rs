@@ -9,10 +9,9 @@ use std::collections::HashMap;
 
 use tjs2::{native_class, ObjId, TjsThrow, Value, Vm};
 
-use crate::main::host::{arg, host_handle};
+use crate::main::host::arg;
 
 const TKDL_SIMPLE: i64 = 1;
-const TKDL_VERBOSE: i64 = 2;
 
 fn syntax_error() -> TjsThrow {
     TjsThrow::error(
@@ -138,8 +137,8 @@ impl Default for KagState {
 
 /// `NativeStore` payload: `Some` while idle, `None` while the state is
 /// temporarily moved out around a re-entrant script callback.
-pub struct KagParserSlot {
-    pub state: Option<KagState>,
+struct KagParserSlot {
+    state: Option<KagState>,
 }
 
 impl Default for KagParserSlot {
@@ -150,10 +149,6 @@ impl Default for KagParserSlot {
     }
 }
 
-
-fn make_kag_parser_state_default() -> Box<dyn tjs2::NativeState> {
-    Box::new(KagParserSlot::default())
-}
 
 fn new_dict(vm: &mut Vm) -> ObjId {
     tjs2::new_dictionary(vm).as_object().unwrap_or_else(|| vm.alloc_obj(tjs2::ScriptObject::plain()))
@@ -465,7 +460,7 @@ fn take_state(vm: &mut Vm, this: ObjId) -> Result<KagState, TjsThrow> {
 }
 
 fn put_state(vm: &mut Vm, this: ObjId, st: KagState) {
-    if let Ok(mut slot) = vm.native_state_mut::<KagParserSlot>(this) {
+    if let Ok(slot) = vm.native_state_mut::<KagParserSlot>(this) {
         slot.state = Some(st);
     }
 }
@@ -494,28 +489,11 @@ where
     let saved = std::mem::take(st);
     vm.native_state_mut::<KagParserSlot>(this)?.state = Some(saved);
     let r = f(vm);
-    if let Ok(mut slot) = vm.native_state_mut::<KagParserSlot>(this) {
+    if let Ok(slot) = vm.native_state_mut::<KagParserSlot>(this) {
         if let Some(s) = slot.state.take() {
             *st = s;
         }
     }
-    r
-}
-
-fn read_state<R>(vm: &mut Vm, this: ObjId, f: impl FnOnce(&KagState) -> R) -> Result<R, TjsThrow> {
-    let st = take_state(vm, this)?;
-    let r = f(&st);
-    put_state(vm, this, st);
-    Ok(r)
-}
-
-fn update_state<F>(vm: &mut Vm, this: ObjId, f: F) -> Result<(), TjsThrow>
-where
-    F: FnOnce(&mut Vm, &mut KagState) -> Result<(), TjsThrow>,
-{
-    let mut st = take_state(vm, this)?;
-    let r = f(vm, &mut st);
-    put_state(vm, this, st);
     r
 }
 
@@ -1413,7 +1391,7 @@ fn get_next_tag(
 
                 let mut entity = false;
                 let mut macroarg = false;
-                let mut value;
+                let value;
                 if b_at(&st.cur_line_str, st.cur_pos) != b'=' {
                     value = "true".to_string();
                 } else {
@@ -1516,23 +1494,23 @@ fn get_next_tag(
                             st.value_variant = Value::Void;
                         }
                     } else if macroarg {
-                        let mut vv = Value::Void;
-                        if let Some(args) = st.macro_top() {
+                        let vv = if let Some(args) = st.macro_top() {
                             let (name, default) = match value.find('|') {
                                 Some(i) => (&value[..i], Some(&value[i + 1..])),
                                 None => (value.as_str(), None),
                             };
-                            vv = vm
+                            let mut v = vm
                                 .get_prop_value(&Value::Object(args), name)
                                 .unwrap_or(Value::Void);
-                            if vv.is_void() {
+                            if v.is_void() {
                                 if let Some(d) = default {
-                                    vv = Value::string(d.to_string());
+                                    v = Value::string(d.to_string());
                                 }
                             }
+                            v
                         } else {
-                            vv = Value::string(value.clone());
-                        }
+                            Value::string(value.clone())
+                        };
                         st.value_variant = vv;
                     } else {
                         st.value_variant = Value::string(value.clone());

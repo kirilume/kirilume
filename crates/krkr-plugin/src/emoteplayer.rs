@@ -18,7 +18,7 @@ use krkr_core::render::mesh::{self, MeshParams, MeshTarget, MeshTexture, MeshVer
 use emote::file::{EmoteBustRule, EmoteChainRule, EmoteChainSegment, EmoteFile};
 use emote::geometry::{EmoteRenderMethod, EmoteVertex};
 use emote::math::{
-    emote_degrees, emote_ortho, emote_radians, emote_scale, emote_translate, EmoteTween, Matrix4,
+    emote_degrees, emote_ortho, emote_radians, emote_scale, EmoteTween, Matrix4,
     Vector3, Vector4,
 };
 use emote::physics::{
@@ -475,7 +475,7 @@ fn rm_load(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> 
         Some(f) => f,
         None => match load_emote_file(vm, &path) {
             Some(f) => {
-                if let Ok(mut st) = vm.native_state_mut::<ResourceManagerState>(this) {
+                if let Ok(st) = vm.native_state_mut::<ResourceManagerState>(this) {
                     st.cache.insert(placed.clone(), f.clone());
                 }
                 f
@@ -493,14 +493,14 @@ fn rm_unload(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow
         let p = krkr_core::main::plugin::storage_placed_path_vm(vm, &path);
         if p.is_empty() { path.clone() } else { p }
     };
-    if let Ok(mut st) = vm.native_state_mut::<ResourceManagerState>(this) {
+    if let Ok(st) = vm.native_state_mut::<ResourceManagerState>(this) {
         st.cache.remove(&placed);
     }
     Ok(Value::Void)
 }
 
 fn rm_unload_all(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
-    if let Ok(mut st) = vm.native_state_mut::<ResourceManagerState>(this) {
+    if let Ok(st) = vm.native_state_mut::<ResourceManagerState>(this) {
         st.cache.clear();
     }
     Ok(Value::Void)
@@ -734,7 +734,7 @@ fn pl_play(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> 
     let name = arg_str(args, 0);
     let rm = vm.native_state::<PlayerState>(this)?.rm;
     let cache = rm_cache_of(vm, rm);
-    let mut st = vm.native_state_mut::<PlayerState>(this)?;
+    let st = vm.native_state_mut::<PlayerState>(this)?;
     st.engine.reset_motion_clocks();
     st.engine.clear_emote_files();
     if st.engine.main_file.is_some() && !st.is_motion {
@@ -820,13 +820,13 @@ fn pl_init_physics(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tj
         return Ok(Value::Void);
     }
     if metadata.as_object().is_none() {
-        let mut st = vm.native_state_mut::<PlayerState>(this)?;
+        let st = vm.native_state_mut::<PlayerState>(this)?;
         let model = st.engine.main_file.clone().unwrap();
         emote_reset_physics_from_file(&mut st.engine.physics, &model);
         return Ok(Value::Void);
     }
     let (bust_rules, hair_rules, parts_rules) = parse_physics_metadata(vm, &metadata);
-    let mut st = vm.native_state_mut::<PlayerState>(this)?;
+    let st = vm.native_state_mut::<PlayerState>(this)?;
     let bust_storage: Vec<BustControl> = bust_rules.iter().map(emote_to_bust_control).collect();
     let hair_storage: Vec<UniControl> = hair_rules.iter().map(emote_to_uni_control).collect();
     let parts_storage: Vec<UniControl> = parts_rules.iter().map(emote_to_uni_control).collect();
@@ -1002,7 +1002,7 @@ fn pl_clear(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow>
     emote_trace("pl_clear", args);
     let layer_val = args.first().cloned().unwrap_or(Value::Void);
     if let Some(lid) = resolve_layer(vm, &layer_val) {
-        if let Ok(mut lst) = vm.native_state_mut::<LayerState>(lid) {
+        if let Ok(lst) = vm.native_state_mut::<LayerState>(lid) {
             lst.pixels.fill(0);
             lst.touch_image();
         }
@@ -1016,7 +1016,7 @@ fn pl_clear(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow>
 
 fn pl_progress(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let ms = arg_f64(args, 0);
-    let mut st = vm.native_state_mut::<PlayerState>(this)?;
+    let st = vm.native_state_mut::<PlayerState>(this)?;
     if st.is_stop
         || !ms.is_finite()
         || ms < 0.0
@@ -1152,7 +1152,7 @@ fn read_layer_pixels(vm: &Vm, layer_id: ObjId, w: i64, h: i64, canvas: &mut [u8]
 }
 
 fn write_layer_pixels(vm: &mut Vm, layer_id: ObjId, w: i64, h: i64, canvas: &[u8]) -> Result<(), TjsThrow> {
-    let mut lst = vm.native_state_mut::<LayerState>(layer_id)?;
+    let lst = vm.native_state_mut::<LayerState>(layer_id)?;
     if lst.image_width < w || lst.image_height < h {
         let nw = lst.image_width.max(w);
         let nh = lst.image_height.max(h);
@@ -1166,7 +1166,6 @@ fn write_layer_pixels(vm: &mut Vm, layer_id: ObjId, w: i64, h: i64, canvas: &[u8
         if n <= canvas.len() && n <= lst.pixels.len() {
             lst.pixels[..n].copy_from_slice(&canvas[..n]);
             lst.touch_image();
-            drop(lst);
             if let Some(hh) = host_handle(vm) {
                 hh.borrow_mut().need_render = true;
             }
@@ -1182,7 +1181,6 @@ fn write_layer_pixels(vm: &mut Vm, layer_id: ObjId, w: i64, h: i64, canvas: &[u8
         }
     }
     lst.touch_image();
-    drop(lst);
     if let Some(hh) = host_handle(vm) {
         hh.borrow_mut().need_render = true;
     }
@@ -1486,7 +1484,7 @@ fn draw_to_adaptor(vm: &mut Vm, this: ObjId, ad_id: ObjId) -> Result<Value, TjsT
         .saturating_mul(h as usize)
         .saturating_mul(4);
     let mut canvas = {
-        let mut ad = vm.native_state_mut::<D3DAdaptorState>(ad_id)?;
+        let ad = vm.native_state_mut::<D3DAdaptorState>(ad_id)?;
         if ad.canvas.len() != need {
             ad.canvas.clear();
             ad.canvas.resize(need, 0);
@@ -1498,7 +1496,7 @@ fn draw_to_adaptor(vm: &mut Vm, this: ObjId, ad_id: ObjId) -> Result<Value, TjsT
         canvas.resize(need, 0);
     }
     {
-        let mut st = vm.native_state_mut::<PlayerState>(this)?;
+        let st = vm.native_state_mut::<PlayerState>(this)?;
         let mut host = SoftEmoteHost::new(w as i32, h as i32, &mut canvas);
         let mut pool = EmoteMaskPool::default();
         st.engine.draw(&mut host, TARGET_MAIN, st.limit, &mut pool);
@@ -1506,7 +1504,7 @@ fn draw_to_adaptor(vm: &mut Vm, this: ObjId, ad_id: ObjId) -> Result<Value, TjsT
             eprintln!("[emote] host: {}", msg);
         }
     }
-    let mut ad = vm.native_state_mut::<D3DAdaptorState>(ad_id)?;
+    let ad = vm.native_state_mut::<D3DAdaptorState>(ad_id)?;
     ad.canvas = canvas;
     Ok(Value::Void)
 }
@@ -1543,7 +1541,7 @@ fn draw_to_layer(vm: &mut Vm, this: ObjId, layer_id: ObjId) -> Result<Value, Tjs
         (st.width, st.height, st.is_self_clear)
     };
     let mut canvas = {
-        let mut st = vm.native_state_mut::<PlayerState>(this)?;
+        let st = vm.native_state_mut::<PlayerState>(this)?;
         std::mem::take(&mut st.soft_canvas)
     };
     let need = (w as usize)
@@ -1559,7 +1557,7 @@ fn draw_to_layer(vm: &mut Vm, this: ObjId, layer_id: ObjId) -> Result<Value, Tjs
         read_layer_pixels(vm, layer_id, w, h, &mut canvas);
     }
     {
-        let mut st = vm.native_state_mut::<PlayerState>(this)?;
+        let st = vm.native_state_mut::<PlayerState>(this)?;
         let mut host = SoftEmoteHost::new(w as i32, h as i32, &mut canvas);
         let mut pool = EmoteMaskPool::default();
         st.engine.draw(&mut host, TARGET_MAIN, st.limit, &mut pool);
@@ -1569,7 +1567,7 @@ fn draw_to_layer(vm: &mut Vm, this: ObjId, layer_id: ObjId) -> Result<Value, Tjs
     }
     write_layer_pixels(vm, layer_id, w, h, &canvas)?;
     {
-        let mut st = vm.native_state_mut::<PlayerState>(this)?;
+        let st = vm.native_state_mut::<PlayerState>(this)?;
         st.soft_canvas = canvas;
     }
     Ok(Value::Void)
@@ -1754,7 +1752,7 @@ fn pl_set_variable(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tj
     let value = arg_f64(args, 1);
     let time = arg_f64(args, 2);
     let easing = arg_f64(args, 3);
-    let mut st = vm.native_state_mut::<PlayerState>(this)?;
+    let st = vm.native_state_mut::<PlayerState>(this)?;
     if st.engine.main_file.is_some() {
         st.engine.set_variable(&name, value, time, easing);
     }
@@ -1785,7 +1783,7 @@ fn pl_set_outer_force(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value,
     if !ofx.is_finite() || !ofy.is_finite() {
         return Ok(Value::Void);
     }
-    let mut st = vm.native_state_mut::<PlayerState>(this)?;
+    let st = vm.native_state_mut::<PlayerState>(this)?;
     let tick = st.engine.control_tick;
     let cur_x = st.forces[index][0].value(tick);
     let cur_y = st.forces[index][1].value(tick);
@@ -1814,7 +1812,7 @@ fn pl_set_draw_affine(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value,
 fn pl_set_camera_offset(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let w = arg_i64(args, 0) as f32;
     let h = arg_i64(args, 1) as f32;
-    let mut st = vm.native_state_mut::<PlayerState>(this)?;
+    let st = vm.native_state_mut::<PlayerState>(this)?;
     st.curr_cam_x = w;
     st.curr_cam_y = h;
     Ok(Value::Void)
@@ -1826,13 +1824,13 @@ fn pl_start_wind(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsT
     let speed = arg_f64(args, 2);
     let pmin = arg_f64(args, 3);
     let pmax = arg_f64(args, 4);
-    let mut st = vm.native_state_mut::<PlayerState>(this)?;
+    let st = vm.native_state_mut::<PlayerState>(this)?;
     st.engine.physics.start_wind(start, goal, speed, pmin, pmax);
     Ok(Value::Void)
 }
 
 fn pl_stop_wind(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
-    let mut st = vm.native_state_mut::<PlayerState>(this)?;
+    let st = vm.native_state_mut::<PlayerState>(this)?;
     st.engine.physics.stop_wind();
     Ok(Value::Void)
 }
@@ -1887,7 +1885,7 @@ fn pl_skip(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow>
 }
 
 fn pl_skip_to_sync(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
-    let mut st = vm.native_state_mut::<PlayerState>(this)?;
+    let st = vm.native_state_mut::<PlayerState>(this)?;
     if let Some(model) = st.engine.main_file.clone() {
         if st.engine.main_motion.is_some() {
             st.clock_passed = model.sync_time as f64;
@@ -1902,7 +1900,7 @@ fn pl_pass(_vm: &mut Vm, _this: ObjId, _args: &[Value]) -> Result<Value, TjsThro
 
 fn pl_stop(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
     emote_trace("pl_stop", &[]);
-    let mut st = vm.native_state_mut::<PlayerState>(this)?;
+    let st = vm.native_state_mut::<PlayerState>(this)?;
     st.is_stop = true;
     st.playing = false;
     st.allplaying = false;
@@ -1912,7 +1910,7 @@ fn pl_stop(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow>
 fn pl_play_timeline(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let name = arg_str(args, 0);
     let flags = arg_i64(args, 1) as i32;
-    let mut st = vm.native_state_mut::<PlayerState>(this)?;
+    let st = vm.native_state_mut::<PlayerState>(this)?;
     if st.engine.main_file.is_some() {
         let tick = st.engine.control_tick as f32;
         st.engine.start_timeline(tick, &name, flags);
@@ -1922,7 +1920,7 @@ fn pl_play_timeline(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, T
 
 fn pl_stop_timeline(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let name = if args.is_empty() { String::new() } else { arg_str(args, 0) };
-    let mut st = vm.native_state_mut::<PlayerState>(this)?;
+    let st = vm.native_state_mut::<PlayerState>(this)?;
     if st.engine.main_file.is_some() {
         st.engine.stop_timeline(&name);
     }
@@ -1973,7 +1971,6 @@ fn timeline_label_list(vm: &mut Vm, this: ObjId, diff: i32) -> Result<Value, Tjs
             }
         }
     }
-    drop(st);
     Ok(tjs2::new_array(vm, labels))
 }
 
@@ -1991,7 +1988,7 @@ fn pl_set_timeline_blend(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Val
     let time = arg_f64(args, 2);
     let easing = arg_f64(args, 3);
     let stop = args.get(4).map(tjs2::ops::truthy).unwrap_or(false);
-    let mut st = vm.native_state_mut::<PlayerState>(this)?;
+    let st = vm.native_state_mut::<PlayerState>(this)?;
     st.engine.blend_timeline(&name, ratio, time, easing, stop);
     Ok(Value::Void)
 }
@@ -2001,7 +1998,7 @@ fn pl_fade_in_timeline(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value
     let time = arg_f64(args, 1);
     let easing = arg_f64(args, 2);
     {
-        let mut st = vm.native_state_mut::<PlayerState>(this)?;
+        let st = vm.native_state_mut::<PlayerState>(this)?;
         let tick = st.engine.control_tick as f32;
         if !st.engine.check_timeline(&name) {
             st.engine.start_timeline(tick, &name, 0);
@@ -2016,7 +2013,7 @@ fn pl_fade_out_timeline(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Valu
     let name = arg_str(args, 0);
     let time = arg_f64(args, 1);
     let easing = arg_f64(args, 2);
-    let mut st = vm.native_state_mut::<PlayerState>(this)?;
+    let st = vm.native_state_mut::<PlayerState>(this)?;
     st.engine.blend_timeline(&name, 0.0, time, easing, true);
     Ok(Value::Void)
 }
@@ -2085,7 +2082,7 @@ fn pl_get_layer_motion(_vm: &mut Vm, _this: ObjId, _args: &[Value]) -> Result<Va
 
 fn pl_set_flip(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let is_flip = arg_bool(args, 0);
-    let mut st = vm.native_state_mut::<PlayerState>(this)?;
+    let st = vm.native_state_mut::<PlayerState>(this)?;
     if is_flip {
         st.curr_zy = -st.curr_zy;
         let tick = st.engine.control_tick;
@@ -2149,7 +2146,7 @@ fn pl_get_animating(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, 
 
 fn pl_set_animating(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let v = arg_bool(args, 0);
-    let mut st = vm.native_state_mut::<PlayerState>(this)?;
+    let st = vm.native_state_mut::<PlayerState>(this)?;
     st.playing = v;
     Ok(Value::Void)
 }
@@ -2215,7 +2212,7 @@ fn pl_set_motion_key(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, 
             .ok()
             .and_then(|r| r.cache.get(&key).cloned())
     });
-    let mut st = vm.native_state_mut::<PlayerState>(this)?;
+    let st = vm.native_state_mut::<PlayerState>(this)?;
     st.motion_key = key;
     st.engine.main_file = file;
     Ok(Value::Void)
@@ -2371,7 +2368,6 @@ fn pl_serialize(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsT
             )
         })
         .collect();
-    drop(st);
     let dict = tjs2::new_dictionary(vm);
     let _ = vm.set_prop_value(&dict, "currCoordx", Value::Real(cx));
     let _ = vm.set_prop_value(&dict, "currCoordy", Value::Real(cy));
@@ -2568,7 +2564,7 @@ fn pl_unserialize(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tjs
             }
         }
     }
-    let mut st = vm.native_state_mut::<PlayerState>(this)?;
+    let st = vm.native_state_mut::<PlayerState>(this)?;
     if let Some(v) = cx { st.curr_coord_x = v; }
     if let Some(v) = cy { st.curr_coord_y = v; }
     if let Some(v) = ang { st.curr_angle = v; }
@@ -2722,7 +2718,6 @@ struct LayerAdaptorState {
     layer: Option<ObjId>,
     target: Option<ObjId>,
     absolute: i64,
-    is_primary: bool,
     parent: Value,
 }
 impl Default for LayerAdaptorState {
@@ -2731,7 +2726,6 @@ impl Default for LayerAdaptorState {
             layer: None,
             target: None,
             absolute: 0,
-            is_primary: false,
             parent: Value::Void,
         }
     }
@@ -2765,7 +2759,7 @@ fn sla_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsT
         .as_object()
         .ok_or_else(|| TjsThrow::error("failed to create layer"))?;
     {
-        let mut lst = vm.native_state_mut::<LayerState>(lid)?;
+        let lst = vm.native_state_mut::<LayerState>(lid)?;
         lst.width = tw;
         lst.height = th;
         lst.image_width = tw;
@@ -2823,7 +2817,7 @@ fn sla_assign(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThro
     }
     // Move dst pixel buffer aside to copy without holding two borrows on `vm`.
     let mut pixels = {
-        let mut d = vm.native_state_mut::<LayerState>(dst_id)?;
+        let d = vm.native_state_mut::<LayerState>(dst_id)?;
         std::mem::take(&mut d.pixels)
     };
     {
@@ -2842,25 +2836,23 @@ fn sla_assign(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThro
             }
         }
     }
-    let mut d = vm.native_state_mut::<LayerState>(dst_id)?;
+    let d = vm.native_state_mut::<LayerState>(dst_id)?;
     d.width = w;
     d.height = h;
     d.image_width = w;
     d.image_height = h;
     d.pixels = pixels;
     let src_meta = {
-        drop(d);
         let s = vm.native_state::<LayerState>(src_id)?;
         (s.visible, s.opacity, s.left, s.top, s.layer_type)
     };
-    let mut d = vm.native_state_mut::<LayerState>(dst_id)?;
+    let d = vm.native_state_mut::<LayerState>(dst_id)?;
     d.visible = src_meta.0;
     d.opacity = src_meta.1;
     d.left = src_meta.2;
     d.top = src_meta.3;
     d.layer_type = src_meta.4;
     d.touch_image();
-    drop(d);
     if let Some(hh) = host_handle(vm) {
         hh.borrow_mut().need_render = true;
     }
@@ -2872,13 +2864,13 @@ fn sla_clear(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThro
         (st.layer, st.target)
     };
     if let Some(lid) = layer {
-        if let Ok(mut lst) = vm.native_state_mut::<LayerState>(lid) {
+        if let Ok(lst) = vm.native_state_mut::<LayerState>(lid) {
             lst.pixels.fill(0);
             lst.visible = false;
             lst.touch_image();
         }
         if let Some(pid) = target {
-            if let Ok(mut pst) = vm.native_state_mut::<LayerState>(pid) {
+            if let Ok(pst) = vm.native_state_mut::<LayerState>(pid) {
                 pst.children.retain(|c| *c != lid);
             }
         }
@@ -2888,7 +2880,7 @@ fn sla_clear(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThro
             hb.need_render = true;
         }
     }
-    if let Ok(mut st) = vm.native_state_mut::<LayerAdaptorState>(this) {
+    if let Ok(st) = vm.native_state_mut::<LayerAdaptorState>(this) {
         st.layer = None;
     }
     Ok(Value::Void)
@@ -2906,11 +2898,11 @@ fn sla_set_absolute(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, T
     let v = arg_i64(args, 0);
     let layer = vm.native_state::<LayerAdaptorState>(this)?.layer;
     if let Some(lid) = layer {
-        if let Ok(mut lst) = vm.native_state_mut::<LayerState>(lid) {
+        if let Ok(lst) = vm.native_state_mut::<LayerState>(lid) {
             lst.absolute_order_index = v;
         }
     }
-    if let Ok(mut st) = vm.native_state_mut::<LayerAdaptorState>(this) {
+    if let Ok(st) = vm.native_state_mut::<LayerAdaptorState>(this) {
         st.absolute = v;
     }
     Ok(Value::Void)
@@ -3017,7 +3009,7 @@ fn d3d_capture(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThr
         return Ok(Value::Void);
     }
     let copied = {
-        let Ok(mut lst) = vm.native_state_mut::<LayerState>(lid) else {
+        let Ok(lst) = vm.native_state_mut::<LayerState>(lid) else {
             return Ok(Value::Void);
         };
         let src_w = w as usize;
@@ -3057,7 +3049,7 @@ fn d3d_capture(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThr
     Ok(Value::Void)
 }
 fn d3d_unload(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
-    if let Ok(mut st) = vm.native_state_mut::<D3DAdaptorState>(this) {
+    if let Ok(st) = vm.native_state_mut::<D3DAdaptorState>(this) {
         st.canvas.fill(0);
     }
     Ok(Value::Void)
@@ -3152,7 +3144,7 @@ pub(crate) fn d3d_emote_draw_host(
     limit: EmoteLimit,
     pool: &mut EmoteMaskPool,
 ) -> Result<(), TjsThrow> {
-    let mut st = vm.native_state_mut::<PlayerState>(core)?;
+    let st = vm.native_state_mut::<PlayerState>(core)?;
     st.engine.draw(host, TARGET_MAIN, limit, pool);
     Ok(())
 }

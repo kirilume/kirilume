@@ -14,7 +14,6 @@ use crate::classes::layer_input as li;
 use crate::classes::window::WindowState;
 use crate::classes::layer_methods::arg_real;
 use crate::main::host::arg_i64;
-use crate::render;
 
 #[derive(Clone, Default)]
 pub struct BitmapLayerTreeOwnerState {
@@ -121,7 +120,7 @@ pub fn lto_refresh_bitmap(vm: &mut Vm, this: ObjId) -> Result<(), TjsThrow> {
             );
         }
     }
-    if let Ok(mut bs) = vm.native_state_mut::<BitmapState>(bmp) {
+    if let Ok(bs) = vm.native_state_mut::<BitmapState>(bmp) {
         bs.width = pw;
         bs.height = ph;
         bs.pixels = out;
@@ -138,7 +137,7 @@ pub fn lto_on_resize(vm: &mut Vm, this: ObjId) -> Result<(), TjsThrow> {
         .ok()
         .and_then(|s| s.bitmap)
     {
-        if let Ok(mut bs) = vm.native_state_mut::<BitmapState>(bmp) {
+        if let Ok(bs) = vm.native_state_mut::<BitmapState>(bmp) {
             bs.width = w;
             bs.height = h;
             bs.pixels = vec![0u8; (w.max(0) * h.max(0) * 4) as usize];

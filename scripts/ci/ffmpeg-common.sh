@@ -42,6 +42,41 @@ ffmpeg_nproc() {
   nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4
 }
 
+# Resolves a possibly relative output path against the caller's cwd (build
+# scripts cd into a scratch dir before writing results).
+ffmpeg_abs_path() {
+  case "$1" in
+    /* | [A-Za-z]:*) echo "$1" ;;
+    *) echo "$(pwd)/$1" ;;
+  esac
+}
+
+# Writes an ld version script that exports exactly the symbols the engine
+# resolves (ELF targets: Linux / Android).
+ffmpeg_write_version_script() {
+  local ver="$1"
+  {
+    echo "{"
+    echo "  global:"
+    for sym in "${FFMPEG_EXPORT_SYMBOLS[@]}"; do
+      echo "    $sym;"
+    done
+    echo "  local:"
+    echo "    *;"
+    echo "};"
+  } >"$ver"
+}
+
+# Writes a ld64 exported-symbols list (one Mach-O symbol, underscore
+# prefixed, per line) for the macOS dylib.
+ffmpeg_write_exports_list() {
+  local list="$1"
+  : >"$list"
+  for sym in "${FFMPEG_EXPORT_SYMBOLS[@]}"; do
+    echo "_$sym" >>"$list"
+  done
+}
+
 # Fetches (unless $FFMPEG_TARBALL points at a local tarball), verifies and
 # unpacks the FFmpeg source tree; prints the source directory on stdout.
 ffmpeg_fetch_source() {

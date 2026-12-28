@@ -384,10 +384,6 @@ fn compile_node(node: &Node, out: &mut Vec<Inst>) {
 }
 
 impl Regex {
-    pub fn compile(pattern: &str) -> Result<Regex, String> {
-        Regex::compile_with_flags(pattern, "")
-    }
-
     pub fn compile_with_flags(pattern: &str, flags: &str) -> Result<Regex, String> {
         let mut parser = Parser {
             chars: pattern.chars().collect(),

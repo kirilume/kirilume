@@ -1,0 +1,30 @@
+name: 功能建议 / Feature
+description: 新功能、脚本兼容性改进或体验优化建议
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢建议！请完整填写带 `*` 的必填项，缺少必填小节的 Issue 会被自动关闭。
+  - type: textarea
+    id: problem
+    attributes:
+      label: 需求描述
+      description: 遇到了什么问题 / 缺什么能力？例如某类游戏脚本、插件或平台支持。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+      description: 你希望它用起来是什么样的？
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 备选方案与补充
+      description: 考虑过的替代方案、参考实现或相关链接（可选）。
+    validations:
+      required: false

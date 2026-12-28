@@ -11,11 +11,10 @@ use std::collections::HashMap;
 
 use tjs2::{native_class, ObjId, TjsThrow, Value, Vm};
 
-use krkr_core::main::host::{arg, host_handle};
+use krkr_core::main::host::arg;
 use krkr_core::main::{PluginContext, PluginDef};
 
 const TKDL_SIMPLE: i64 = 1;
-const TKDL_VERBOSE: i64 = 2;
 
 fn syntax_error() -> TjsThrow {
     TjsThrow::error(
@@ -182,8 +181,8 @@ impl Default for KagState {
 
 /// `NativeStore` payload: `Some` while idle, `None` while the state is
 /// temporarily moved out around a re-entrant script callback.
-pub struct KagParserSlot {
-    pub state: Option<KagState>,
+struct KagParserSlot {
+    state: Option<KagState>,
 }
 
 impl Default for KagParserSlot {
@@ -192,11 +191,6 @@ impl Default for KagParserSlot {
             state: Some(KagState::default()),
         }
     }
-}
-
-
-fn make_kag_parser_state_default() -> Box<dyn tjs2::NativeState> {
-    Box::new(KagParserSlot::default())
 }
 
 fn new_dict(vm: &mut Vm) -> ObjId {
@@ -234,10 +228,6 @@ fn array_push(vm: &mut Vm, arr: ObjId, val: Value) {
 fn array_get(vm: &mut Vm, arr: ObjId, idx: i64) -> Value {
     vm.get_index(&Value::Object(arr), &Value::Integer(idx))
         .unwrap_or(Value::Void)
-}
-
-fn array_set(vm: &mut Vm, arr: ObjId, idx: i64, val: Value) {
-    let _ = vm.set_index(&Value::Object(arr), &Value::Integer(idx), val);
 }
 
 fn array_clear(vm: &mut Vm, arr: ObjId) {
@@ -852,7 +842,7 @@ fn take_state(vm: &mut Vm, this: ObjId) -> Result<KagState, TjsThrow> {
 }
 
 fn put_state(vm: &mut Vm, this: ObjId, st: KagState) {
-    if let Ok(mut slot) = vm.native_state_mut::<KagParserSlot>(this) {
+    if let Ok(slot) = vm.native_state_mut::<KagParserSlot>(this) {
         slot.state = Some(st);
     }
 }
@@ -881,28 +871,11 @@ where
     let saved = std::mem::take(st);
     vm.native_state_mut::<KagParserSlot>(this)?.state = Some(saved);
     let r = f(vm);
-    if let Ok(mut slot) = vm.native_state_mut::<KagParserSlot>(this) {
+    if let Ok(slot) = vm.native_state_mut::<KagParserSlot>(this) {
         if let Some(s) = slot.state.take() {
             *st = s;
         }
     }
-    r
-}
-
-fn read_state<R>(vm: &mut Vm, this: ObjId, f: impl FnOnce(&KagState) -> R) -> Result<R, TjsThrow> {
-    let st = take_state(vm, this)?;
-    let r = f(&st);
-    put_state(vm, this, st);
-    Ok(r)
-}
-
-fn update_state<F>(vm: &mut Vm, this: ObjId, f: F) -> Result<(), TjsThrow>
-where
-    F: FnOnce(&mut Vm, &mut KagState) -> Result<(), TjsThrow>,
-{
-    let mut st = take_state(vm, this)?;
-    let r = f(vm, &mut st);
-    put_state(vm, this, st);
     r
 }
 
@@ -940,21 +913,6 @@ fn eval_exp_sync(
 ) -> Result<Value, TjsThrow> {
     let e = exp.to_string();
     run_script(vm, this, st, |vm| eval_exp(vm, owner, &e))
-}
-
-fn apply_step_next(st: &mut KagState, multi_line: usize, ldelim: u8) {
-    if multi_line > st.cur_line {
-        st.cur_line = multi_line + 1;
-        st.cur_pos = 0;
-        st.line_buffer_using = false;
-    }
-    if ldelim == 0 {
-        st.cur_line += 1;
-        st.cur_pos = 0;
-        st.line_buffer_using = false;
-    } else {
-        st.cur_pos += 1;
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1325,45 +1283,6 @@ fn pop_call_stack(
 // ---------------------------------------------------------------------------
 // GetNextTag
 // ---------------------------------------------------------------------------
-
-#[derive(PartialEq, Eq, Clone, Copy)]
-enum TagKind {
-    Other,
-    If,
-    Else,
-    Elsif,
-    Ignore,
-    Endif,
-    Endignore,
-    Emb,
-    Macro,
-    Endmacro,
-    Macropop,
-    Erasemacro,
-    Jump,
-    Call,
-    Return,
-}
-
-fn tag_kind(name: &str) -> TagKind {
-    match name {
-        "if" => TagKind::If,
-        "ignore" => TagKind::Ignore,
-        "endif" => TagKind::Endif,
-        "endignore" => TagKind::Endignore,
-        "else" => TagKind::Else,
-        "elsif" => TagKind::Elsif,
-        "emb" => TagKind::Emb,
-        "macro" => TagKind::Macro,
-        "endmacro" => TagKind::Endmacro,
-        "macropop" => TagKind::Macropop,
-        "erasemacro" => TagKind::Erasemacro,
-        "jump" => TagKind::Jump,
-        "call" => TagKind::Call,
-        "return" => TagKind::Return,
-        _ => TagKind::Other,
-    }
-}
 
 /// Returns `Ok(None)` when there are no more tags (`void` in TJS).
 #[derive(Clone, Copy, PartialEq, Eq)]

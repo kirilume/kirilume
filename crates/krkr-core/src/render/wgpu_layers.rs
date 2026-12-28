@@ -88,6 +88,8 @@ struct Pipelines {
     bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     blank_bind_group: wgpu::BindGroup,
+    /// Owns the 1x1 placeholder texture backing `blank_bind_group`.
+    #[allow(dead_code)]
     blank_texture: wgpu::Texture,
 }
 

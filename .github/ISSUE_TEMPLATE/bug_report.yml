@@ -1,0 +1,51 @@
+name: 问题反馈 / Bug
+description: 报告崩溃、渲染错误、音频异常、游戏兼容性问题等
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！请完整填写带 `*` 的必填项，缺少必填小节的 Issue 会被自动关闭。
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 发生了什么？尽量不要只写一句「不能用」，说明现象和出错位置。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 一步步写出如何复现（启动方式、点了什么、是否必现）。
+      placeholder: |
+        1. 打开启动器 / 运行 kirilume ...
+        2. 添加游戏 / 启动某个 XP3 ...
+        3. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 运行环境
+      description: 在哪个平台的产物上出现的？
+      options:
+        - Windows (kirilume-windows-x64)
+        - Linux (AppImage / tar.gz)
+        - macOS (arm64)
+        - Android APK (arm64)
+        - 自行源码构建
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充信息
+      description: 版本 / commit、游戏名或 XP3、错误日志、截图录屏等（可选）。
+      placeholder: |
+        版本/commit:
+        游戏/脚本:
+        日志或截图:
+    validations:
+      required: false

@@ -646,7 +646,7 @@ impl App {
     /// Create the wgpu surface / presenter for `win` and install it on the
     /// host. Called on window creation and again when a suspended activity
     /// resumes with a fresh native surface (Android).
-    fn install_presenter(&mut self, win: Arc<Window>, event_loop: &ActiveEventLoop) -> bool {
+    fn install_presenter(&mut self, win: Arc<Window>, _event_loop: &ActiveEventLoop) -> bool {
         // Release the previous presenter/surface before re-initialising the
         // shared wgpu runtime for the (possibly new) native window.
         self.host.borrow_mut().presenter = None;

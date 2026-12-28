@@ -13,6 +13,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Kind(pub u8);
 
+#[allow(non_upper_case_globals)]
 impl Kind {
     pub const None: Kind = Kind(0x00);
     pub const Null: Kind = Kind(0x01);

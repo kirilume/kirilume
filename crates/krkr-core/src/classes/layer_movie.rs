@@ -108,7 +108,7 @@ fn call_movie_callback(vm: &mut Vm, layer: ObjId, name: &str) -> Result<(), TjsT
 fn apply_movie_frame(vm: &mut Vm, layer: ObjId, alpha: bool, frame: VideoFrame) {
     let fw = frame.width as i64;
     let fh = frame.height as i64;
-    if let Ok(mut st) = vm.native_state_mut::<LayerState>(layer) {
+    if let Ok(st) = vm.native_state_mut::<LayerState>(layer) {
         let dw = st.image_width.max(0);
         let dh = st.image_height.max(0);
         if dw > 0 && dh > 0 && fw > 0 && fh > 0 {
@@ -153,7 +153,7 @@ pub fn layer_movie_open(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Valu
     let alpha = arg_bool(args, 1);
     // Clear any previously opened movie without firing callbacks.
     stop_movie_audio(vm, this);
-    if let Ok(mut st) = vm.native_state_mut::<LayerState>(this) {
+    if let Ok(st) = vm.native_state_mut::<LayerState>(this) {
         st.movie = None;
     }
     let bytes = crate::main::plugin::storage_read_vm(vm, &name);
@@ -247,7 +247,7 @@ pub fn layer_movie_stop_impl(
         .and_then(|st| st.movie.as_ref().map(|m| m.playing))
         .unwrap_or(false);
     stop_movie_audio(vm, this);
-    if let Ok(mut st) = vm.native_state_mut::<LayerState>(this) {
+    if let Ok(st) = vm.native_state_mut::<LayerState>(this) {
         st.movie = None;
     }
     mark_render(vm);

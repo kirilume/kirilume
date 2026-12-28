@@ -594,7 +594,6 @@ fn sample_kernel(src: &[u8], sw: usize, sh: usize, fx: f64, fy: f64, mode: Sampl
 }
 
 #[inline]
-#[inline]
 fn blend_sampled(
     dst: &mut [u8],
     di: usize,

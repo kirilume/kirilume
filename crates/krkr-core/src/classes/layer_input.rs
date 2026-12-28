@@ -64,7 +64,7 @@ fn set_mouse_cursor(vm: &mut Vm, owner: ObjId, cursor: i64) -> Result<(), TjsThr
             "onSetMouseCursor",
             vec![Value::Integer(cursor)],
         )?;
-    } else if let Ok(mut ws) = vm.native_state_mut::<WindowState>(owner) {
+    } else if let Ok(ws) = vm.native_state_mut::<WindowState>(owner) {
         ws.mouse_cursor_state = cursor;
     }
     Ok(())
@@ -254,7 +254,7 @@ pub fn notify_hint_change(vm: &mut Vm, layer: ObjId) -> Result<(), TjsThrow> {
 /// `LayerManager::ReleaseCapture`.
 pub fn release_capture(vm: &mut Vm, owner: ObjId) -> Result<(), TjsThrow> {
     let (had, capture) = {
-        let mut ws = vm.native_state_mut::<WindowState>(owner)?;
+        let ws = vm.native_state_mut::<WindowState>(owner)?;
         ws.release_capture_called = true;
         (ws.capture_layer.is_some(), ws.capture_layer.take())
     };
@@ -275,14 +275,14 @@ pub fn release_capture(vm: &mut Vm, owner: ObjId) -> Result<(), TjsThrow> {
 }
 
 pub fn release_touch_capture(vm: &mut Vm, owner: ObjId, id: u32) -> Result<(), TjsThrow> {
-    if let Ok(mut ws) = vm.native_state_mut::<WindowState>(owner) {
+    if let Ok(ws) = vm.native_state_mut::<WindowState>(owner) {
         ws.touch_capture.retain(|(tid, _)| *tid != id);
     }
     Ok(())
 }
 
 pub fn release_touch_capture_all(vm: &mut Vm, owner: ObjId) -> Result<(), TjsThrow> {
-    if let Ok(mut ws) = vm.native_state_mut::<WindowState>(owner) {
+    if let Ok(ws) = vm.native_state_mut::<WindowState>(owner) {
         ws.touch_capture.clear();
     }
     Ok(())
@@ -295,7 +295,7 @@ fn touch_capture_layer(vm: &Vm, owner: ObjId, id: u32) -> Option<ObjId> {
 }
 
 fn set_touch_capture(vm: &mut Vm, owner: ObjId, id: u32, layer: ObjId) {
-    if let Ok(mut ws) = vm.native_state_mut::<WindowState>(owner) {
+    if let Ok(ws) = vm.native_state_mut::<WindowState>(owner) {
         if let Some(e) = ws.touch_capture.iter_mut().find(|(tid, _)| *tid == id) {
             e.1 = layer;
         } else {
@@ -430,7 +430,7 @@ pub fn fire_mouse_move(
     flags: i64,
 ) -> Result<(), TjsThrow> {
     let (prev_sent, poschanged) = {
-        let mut ws = vm.native_state_mut::<WindowState>(owner)?;
+        let ws = vm.native_state_mut::<WindowState>(owner)?;
         let poschanged = ws.last_mouse_move_x != x || ws.last_mouse_move_y != y;
         ws.last_mouse_move_x = x;
         ws.last_mouse_move_y = y;
@@ -568,7 +568,7 @@ pub fn force_mouse_leave(vm: &mut Vm, owner: ObjId) -> Result<(), TjsThrow> {
     let last = vm
         .native_state_mut::<WindowState>(owner)
         .ok()
-        .and_then(|mut ws| ws.last_mouse_sent.take());
+        .and_then(|ws| ws.last_mouse_sent.take());
     if let Some(l) = last {
         call_layer(vm, l, "onMouseLeave", Vec::new())?;
     }
@@ -926,7 +926,7 @@ pub fn mgr_set_ime_mode(vm: &mut Vm, owner: ObjId, mode: i64) -> Result<(), TjsT
             "onSetImeMode",
             vec![Value::Integer(mode)],
         )?;
-    } else if let Ok(mut ws) = vm.native_state_mut::<WindowState>(owner) {
+    } else if let Ok(ws) = vm.native_state_mut::<WindowState>(owner) {
         ws.ime_mode = mode;
     }
     Ok(())

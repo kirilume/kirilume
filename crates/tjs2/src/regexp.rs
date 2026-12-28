@@ -240,7 +240,7 @@ fn regexp_replace(vm: &mut Vm, this: crate::ObjId, args: &[Value]) -> Result<Val
         ops::to_string(&args[1])
     };
     let (re, global) = {
-        let mut st = vm.native_state_mut::<RegExpState>(this)?;
+        let st = vm.native_state_mut::<RegExpState>(this)?;
         let global = st.flags.contains('g');
         (st.compiled.take(), global)
     };

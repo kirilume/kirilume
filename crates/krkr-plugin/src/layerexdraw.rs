@@ -156,10 +156,6 @@ struct PathData {
 }
 
 impl PathData {
-    fn ops(&self) -> &[PathOp] {
-        &self.ops
-    }
-
     fn push(&mut self, op: PathOp) {
         self.ops.push(op);
     }
@@ -336,16 +332,11 @@ struct TexturePix {
 
 #[derive(Clone)]
 struct PathGradientData {
-    x1: f32,
-    y1: f32,
-    x2: f32,
-    y2: f32,
     cx: f32,
     cy: f32,
     cr: f32,
     fx: f32,
     fy: f32,
-    fr: f32,
     stops: Vec<(f32, u32)>,
     path_has_center_point: bool,
     path_cx: f32,
@@ -735,7 +726,6 @@ struct FontInfoState {
     em_size: f64,
     style: i64,
     force_self_path_draw: bool,
-    gdiplus_unsupported_font: bool,
 }
 impl NativeState for FontInfoState {}
 
@@ -820,7 +810,7 @@ fn create_hatch_pattern(style: i64, fore_color: u32, back_color: u32, size: u32)
     paint.set_color(fg);
     paint.anti_alias = false;
 
-    let mut fill_rect = |pix: &mut Pixmap, x: f32, y: f32, w: f32, h: f32| {
+    let fill_rect = |pix: &mut Pixmap, x: f32, y: f32, w: f32, h: f32| {
         if let Some(r) = tiny_skia::Rect::from_xywh(x, y, w, h) {
             pix.fill_rect(r, &paint, Transform::identity(), None);
         }
@@ -986,16 +976,11 @@ fn create_brush(vm: &mut Vm, color_or_brush: &Value) -> Result<BrushData, TjsThr
                 return Err(TjsThrow::error("must set points"));
             }
             let mut pg = PathGradientData {
-                x1: 0.0,
-                y1: 0.0,
-                x2: 0.0,
-                y2: 0.0,
                 cx: 0.0,
                 cy: 0.0,
                 cr: 0.0,
                 fx: 0.0,
                 fy: 0.0,
-                fr: 0.0,
                 stops: Vec::new(),
                 path_has_center_point: false,
                 path_cx: 0.0,
@@ -1098,7 +1083,7 @@ fn create_brush(vm: &mut Vm, color_or_brush: &Value) -> Result<BrushData, TjsThr
     }
 }
 
-fn parse_line_cap(v: &Value, pw: f64) -> Option<(u8, Option<PathData>)> {
+fn parse_line_cap(v: &Value, _pw: f64) -> Option<(u8, Option<PathData>)> {
     match v {
         Value::Void => Some((0, None)),
         Value::Integer(n) => {
@@ -1471,7 +1456,6 @@ fn layer_states(vm: &mut Vm) -> &mut LayerStateMap {
 }
 
 struct LayerBuf {
-    name: String,
     w: i64,
     h: i64,
     /// Effective clip rect (left, top, right, bottom) in layer pixels.
@@ -1507,9 +1491,8 @@ fn layer_call<R>(
         }
     }
     let mut ld = layer_states(vm).remove(&this).unwrap_or_default();
-    let (name, w, h, clip, pixels) = {
-        let mut st = vm.native_state_mut::<LayerState>(this)?;
-        let name = st.name.clone();
+    let (w, h, clip, pixels) = {
+        let st = vm.native_state_mut::<LayerState>(this)?;
         let w = st.image_width;
         let h = st.image_height;
         let (cx0, cy0, cx1, cy1) = st.clip_bounds();
@@ -1519,10 +1502,9 @@ fn layer_call<R>(
         } else {
             None
         };
-        (name, w, h, (cx0, cy0, cx1, cy1), pixels)
+        (w, h, (cx0, cy0, cx1, cy1), pixels)
     };
     let mut lb = LayerBuf {
-        name,
         w,
         h,
         clip,
@@ -1531,14 +1513,14 @@ fn layer_call<R>(
     };
     let res = f(vm, &mut ld, &mut lb);
     if let Some(px) = lb.pixels.take() {
-        if let Ok(mut st) = vm.native_state_mut::<LayerState>(this) {
+        if let Ok(st) = vm.native_state_mut::<LayerState>(this) {
             st.pixels = px;
             if lb.dirty {
                 st.touch_image();
             }
         }
     } else if lb.dirty {
-        if let Ok(mut st) = vm.native_state_mut::<LayerState>(this) {
+        if let Ok(st) = vm.native_state_mut::<LayerState>(this) {
             st.touch_image();
         }
     }
@@ -1657,10 +1639,6 @@ fn clear_layer_region(lb: &mut LayerBuf, argb: u32) {
         }
     }
     lb.dirty = true;
-}
-
-fn mark(self_dirty: &mut bool) {
-    *self_dirty = true;
 }
 
 // ---------------------------------------------------------------------------
@@ -2268,7 +2246,7 @@ fn snapshot_image(vm: &mut Vm, v: &Value) -> Option<ImageArg> {
 
 #[allow(clippy::too_many_arguments)]
 fn draw_image_affine_buf(
-    vm: &mut Vm,
+    _vm: &mut Vm,
     lb: &mut LayerBuf,
     src: &ImageArg,
     sleft: f64,
@@ -2406,16 +2384,10 @@ fn redraw_record_image(lb: &mut LayerBuf, view_transform: [f32; 6]) {
 // GdiPlus.PointF
 // ---------------------------------------------------------------------------
 
-fn pointf_construct(_vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
-    let _ = args;
-    let _ = this;
-    Ok(Value::Void)
-}
-
 fn pointf_ctor(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let x = arg_real(args, 0);
     let y = arg_real(args, 1);
-    let mut st = vm.native_state_mut::<PointFState>(this)?;
+    let st = vm.native_state_mut::<PointFState>(this)?;
     st.x = x;
     st.y = y;
     Ok(Value::Void)
@@ -2453,7 +2425,7 @@ fn rectf_ctor(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThro
     let y = arg_real(args, 1);
     let w = arg_real(args, 2);
     let h = arg_real(args, 3);
-    let mut st = vm.native_state_mut::<RectFState>(this)?;
+    let st = vm.native_state_mut::<RectFState>(this)?;
     st.x = x;
     st.y = y;
     st.w = w;
@@ -2534,7 +2506,7 @@ fn rectf_equals(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsTh
 fn rectf_inflate(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let dw = arg_real(args, 0);
     let dh = arg_real(args, 1);
-    let mut st = vm.native_state_mut::<RectFState>(this)?;
+    let st = vm.native_state_mut::<RectFState>(this)?;
     st.x -= dw;
     st.y -= dh;
     st.w += dw * 2.0;
@@ -2543,7 +2515,7 @@ fn rectf_inflate(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsT
 }
 fn rectf_inflate_point(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let (dw, dh) = read_point(vm, args.first().unwrap_or(&Value::Void));
-    let mut st = vm.native_state_mut::<RectFState>(this)?;
+    let st = vm.native_state_mut::<RectFState>(this)?;
     st.x -= dw;
     st.y -= dh;
     st.w += dw * 2.0;
@@ -2565,7 +2537,7 @@ fn rectf_is_empty_area(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Valu
 fn rectf_offset(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let dx = arg_real(args, 0);
     let dy = arg_real(args, 1);
-    let mut st = vm.native_state_mut::<RectFState>(this)?;
+    let st = vm.native_state_mut::<RectFState>(this)?;
     st.x += dx;
     st.y += dy;
     Ok(Value::Void)
@@ -2585,7 +2557,7 @@ fn rectf_union(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThr
     let maxx = (ax + aw).max(bx + bw);
     let maxy = (ay + ah).max(by + bh);
     if let Value::Object(oid) = out_val {
-        if let Ok(mut st) = vm.native_state_mut::<RectFState>(oid) {
+        if let Ok(st) = vm.native_state_mut::<RectFState>(oid) {
             st.x = minx;
             st.y = miny;
             st.w = maxx - minx;
@@ -2709,7 +2681,7 @@ fn matrix_multiply(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tj
     Ok(Value::Integer(0))
 }
 fn matrix_reset(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
-    let mut st = vm.native_state_mut::<MatrixState>(this)?;
+    let st = vm.native_state_mut::<MatrixState>(this)?;
     *st = MatrixState::default();
     Ok(Value::Void)
 }
@@ -2787,7 +2759,7 @@ fn matrix_translate(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, T
     let dx = arg_real(args, 0);
     let dy = arg_real(args, 1);
     let order = arg_int(args, 2);
-    let mut st = vm.native_state_mut::<MatrixState>(this)?;
+    let st = vm.native_state_mut::<MatrixState>(this)?;
     st.offsetx += dx;
     st.offsety += dy;
     let temp = st.core;
@@ -2811,7 +2783,7 @@ fn image_ctor(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThro
         let name = s.to_string();
         match load_texture_from_name(vm, &name) {
             Some(tex) => {
-                let mut st = vm.native_state_mut::<ImageState>(this)?;
+                let st = vm.native_state_mut::<ImageState>(this)?;
                 st.kind = ImageKind::Bitmap;
                 st.width = tex.width as i32;
                 st.height = tex.height as i32;
@@ -2829,7 +2801,7 @@ fn image_load(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThro
     let filename = arg_str(args, 0);
     match load_texture_from_name(vm, &filename) {
         Some(tex) => {
-            let mut st = vm.native_state_mut::<ImageState>(this)?;
+            let st = vm.native_state_mut::<ImageState>(this)?;
             st.kind = ImageKind::Bitmap;
             st.width = tex.width as i32;
             st.height = tex.height as i32;
@@ -2940,7 +2912,7 @@ fn image_get_type(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, Tj
 }
 fn image_rotate_flip(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let rf = arg_int(args, 0);
-    let mut st = vm.native_state_mut::<ImageState>(this)?;
+    let st = vm.native_state_mut::<ImageState>(this)?;
     match rf {
         0 => Ok(Value::Integer(0)),
         1 => {
@@ -2976,7 +2948,7 @@ fn font_ctor(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow
     let em = arg_real(args, 1);
     let style = arg_int(args, 2);
     {
-        let mut st = vm.native_state_mut::<FontInfoState>(this)?;
+        let st = vm.native_state_mut::<FontInfoState>(this)?;
         st.family_name = family.clone();
         st.em_size = em;
         st.style = style;
@@ -3200,7 +3172,7 @@ fn path_op_draw_arc(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, T
     let cy = (y + ry as f64) as f32;
     let start_rad = (start_angle * std::f64::consts::PI / 180.0) as f32;
     let sweep_rad = (sweep_angle * std::f64::consts::PI / 180.0) as f32;
-    let mut st = vm.native_state_mut::<PathState>(this)?;
+    let st = vm.native_state_mut::<PathState>(this)?;
     let add_move = !st.data.figure_started;
     path_elliptic_arc(&mut st.data.ops, cx, cy, rx, ry, start_rad, sweep_rad, add_move);
     st.data.figure_started = true;
@@ -3219,7 +3191,7 @@ fn path_op_draw_pie(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, T
     let cy = (y + ry as f64) as f32;
     let start_rad = (start_angle * std::f64::consts::PI / 180.0) as f32;
     let sweep_rad = (sweep_angle * std::f64::consts::PI / 180.0) as f32;
-    let mut st = vm.native_state_mut::<PathState>(this)?;
+    let st = vm.native_state_mut::<PathState>(this)?;
     let ops = &mut st.data.ops;
     ops.push(PathOp::Move(cx, cy));
     st.data.figure_started = true;
@@ -3240,7 +3212,7 @@ fn path_op_draw_bezier(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value
     let y3 = arg_real(args, 5) as f32;
     let x4 = arg_real(args, 6) as f32;
     let y4 = arg_real(args, 7) as f32;
-    let mut st = vm.native_state_mut::<PathState>(this)?;
+    let st = vm.native_state_mut::<PathState>(this)?;
     if !st.data.figure_started {
         st.data.ops.push(PathOp::Move(x1, y1));
         st.data.figure_started = true;
@@ -3253,7 +3225,7 @@ fn path_op_draw_beziers(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Valu
     if ps.len() < 4 || (ps.len() - 1) % 3 != 0 {
         return Ok(Value::Void);
     }
-    let mut st = vm.native_state_mut::<PathState>(this)?;
+    let st = vm.native_state_mut::<PathState>(this)?;
     if !st.data.figure_started {
         st.data
             .ops
@@ -3276,7 +3248,7 @@ fn path_op_draw_beziers(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Valu
 }
 fn path_op_draw_closed_curve(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let ps = get_points(vm, args.first().unwrap_or(&Value::Void));
-    let mut st = vm.native_state_mut::<PathState>(this)?;
+    let st = vm.native_state_mut::<PathState>(this)?;
     if closed_curve_ops(&mut st.data.ops, &ps, 0.5) {
         st.data.figure_started = true;
     }
@@ -3285,7 +3257,7 @@ fn path_op_draw_closed_curve(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result
 fn path_op_draw_closed_curve2(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let ps = get_points(vm, args.first().unwrap_or(&Value::Void));
     let tension = arg_real(args, 1);
-    let mut st = vm.native_state_mut::<PathState>(this)?;
+    let st = vm.native_state_mut::<PathState>(this)?;
     if closed_curve_ops(&mut st.data.ops, &ps, tension) {
         st.data.figure_started = true;
     }
@@ -3293,7 +3265,7 @@ fn path_op_draw_closed_curve2(vm: &mut Vm, this: ObjId, args: &[Value]) -> Resul
 }
 fn path_op_draw_curve(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let ps = get_points(vm, args.first().unwrap_or(&Value::Void));
-    let mut st = vm.native_state_mut::<PathState>(this)?;
+    let st = vm.native_state_mut::<PathState>(this)?;
     if ps.len() >= 2 && !st.data.figure_started {
         st.data
             .ops
@@ -3306,7 +3278,7 @@ fn path_op_draw_curve(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value,
 fn path_op_draw_curve2(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let ps = get_points(vm, args.first().unwrap_or(&Value::Void));
     let tension = arg_real(args, 1);
-    let mut st = vm.native_state_mut::<PathState>(this)?;
+    let st = vm.native_state_mut::<PathState>(this)?;
     if ps.len() >= 2 && !st.data.figure_started {
         st.data
             .ops
@@ -3321,7 +3293,7 @@ fn path_op_draw_curve3(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value
     let offset = arg_int(args, 1);
     let nseg = arg_int(args, 2);
     let tension = arg_real(args, 3);
-    let mut st = vm.native_state_mut::<PathState>(this)?;
+    let st = vm.native_state_mut::<PathState>(this)?;
     if ps.len() < 2 {
         return Ok(Value::Void);
     }
@@ -3349,7 +3321,7 @@ fn path_op_draw_ellipse(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Valu
     let cy = (y + h / 2.0) as f32;
     let rx = (w / 2.0) as f32;
     let ry = (h / 2.0) as f32;
-    let mut st = vm.native_state_mut::<PathState>(this)?;
+    let st = vm.native_state_mut::<PathState>(this)?;
     add_ellipse_to(&mut st.data.ops, cx, cy, rx, ry);
     st.data.figure_started = false;
     Ok(Value::Void)
@@ -3359,7 +3331,7 @@ fn path_op_draw_line(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, 
     let y1 = arg_real(args, 1) as f32;
     let x2 = arg_real(args, 2) as f32;
     let y2 = arg_real(args, 3) as f32;
-    let mut st = vm.native_state_mut::<PathState>(this)?;
+    let st = vm.native_state_mut::<PathState>(this)?;
     if !st.data.figure_started {
         st.data.ops.push(PathOp::Move(x1, y1));
         st.data.figure_started = true;
@@ -3374,7 +3346,7 @@ fn path_op_draw_lines(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value,
     if ps.is_empty() {
         return Ok(Value::Void);
     }
-    let mut st = vm.native_state_mut::<PathState>(this)?;
+    let st = vm.native_state_mut::<PathState>(this)?;
     if !st.data.figure_started {
         st.data
             .ops
@@ -3391,7 +3363,7 @@ fn path_op_draw_polygon(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Valu
     if ps.is_empty() {
         return Ok(Value::Void);
     }
-    let mut st = vm.native_state_mut::<PathState>(this)?;
+    let st = vm.native_state_mut::<PathState>(this)?;
     st.data
         .ops
         .push(PathOp::Move(ps[0].0 as f32, ps[0].1 as f32));
@@ -3407,14 +3379,14 @@ fn path_op_draw_rectangle(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Va
     let y = arg_real(args, 1) as f32;
     let w = arg_real(args, 2) as f32;
     let h = arg_real(args, 3) as f32;
-    let mut st = vm.native_state_mut::<PathState>(this)?;
+    let st = vm.native_state_mut::<PathState>(this)?;
     st.data.add_rect(x, y, w, h);
     st.data.figure_started = false;
     Ok(Value::Void)
 }
 fn path_op_draw_rectangles(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let rs = get_rects(vm, args.first().unwrap_or(&Value::Void));
-    let mut st = vm.native_state_mut::<PathState>(this)?;
+    let st = vm.native_state_mut::<PathState>(this)?;
     for (x, y, w, h) in rs {
         st.data.add_rect(x as f32, y as f32, w as f32, h as f32);
     }
@@ -3471,10 +3443,6 @@ fn layer_draw_path(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tj
         .get(1)
         .and_then(|v| get_path_arg(vm, v));
     layer_shape_call(vm, this, &app_val, path)
-}
-
-fn arg_point(args: &[Value], i: usize) -> (f64, f64) {
-    (arg_real(args, i), arg_real(args, i + 1))
 }
 
 fn layer_shape_from_args(

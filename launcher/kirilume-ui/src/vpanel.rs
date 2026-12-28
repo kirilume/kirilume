@@ -89,7 +89,7 @@ pub fn show_toolbar(
     out: &mut VUiOutcome,
 ) -> Rect {
     let mut clicked: Option<&'static str> = None;
-    let resp = egui::Area::new(egui::Id::new("vinput-toolbar"))
+    let resp = egui::Area::new(egui::Id::unique("vinput-toolbar"))
         .order(egui::Order::Foreground)
         .anchor(Align2::RIGHT_TOP, [-12.0, -10.0])
         .show(ctx, |ui| {
@@ -215,7 +215,7 @@ fn kv_row(ui: &mut egui::Ui, left: &str, right: &str, right_color: Color32) -> b
 }
 
 fn dim_screen(ctx: &egui::Context, id: &str, viewport: Rect, alpha: u8) {
-    egui::Area::new(egui::Id::new(id))
+    egui::Area::new(egui::Id::unique(id))
         .order(egui::Order::Foreground)
         .fixed_pos(Pos2::ZERO)
         .show(ctx, |ui| {
@@ -246,7 +246,7 @@ pub fn show_settings(
     let mut start_edit = false;
     let mut pick: Option<PickTarget> = None;
 
-    let resp = egui::Area::new(egui::Id::new("vinput-settings"))
+    let resp = egui::Area::new(egui::Id::unique("vinput-settings"))
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
@@ -537,7 +537,7 @@ pub fn show_key_picker(
     let mut chosen: Option<&'static str> = None;
     let mut cancel = false;
 
-    let resp = egui::Area::new(egui::Id::new("vinput-picker"))
+    let resp = egui::Area::new(egui::Id::unique("vinput-picker"))
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
@@ -676,7 +676,7 @@ pub fn show_layout_bar(
     let mut done = false;
     let mut slider_val: f32 = 1.0;
     let mut slider_changed = false;
-    let resp = egui::Area::new(egui::Id::new("vinput-layout-bar"))
+    let resp = egui::Area::new(egui::Id::unique("vinput-layout-bar"))
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_BOTTOM, [0.0, -14.0])
         .show(ctx, |ui| {
@@ -780,7 +780,7 @@ pub fn show_ime_bar(
     if !panel.ime_active {
         return Rect::NOTHING;
     }
-    let resp = egui::Area::new(egui::Id::new("vinput-ime-bar"))
+    let resp = egui::Area::new(egui::Id::unique("vinput-ime-bar"))
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_TOP, [0.0, 56.0])
         .show(ctx, |ui| {

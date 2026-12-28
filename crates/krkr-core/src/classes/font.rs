@@ -8,7 +8,7 @@ use crate::classes::bitmap::new_rect_value;
 use crate::main::host::{arg_f64, arg_i64, arg_str, host_handle, Host};
 use crate::media::font::prerender::{PrerenderFont, PrerenderKey};
 use crate::media::font::{load_font_bytes, load_font_bytes_at, LoadedFont};
-use crate::render::{text_height, text_width};
+use crate::render::text_height;
 
 const TVP_TF_ITALIC: u32 = 0x0100;
 const TVP_TF_BOLD: u32 = 0x0200;
@@ -164,7 +164,6 @@ pub fn ensure_face_loaded(host: &mut Host, face: &str) {
                 }
                 host.fonts.push(loaded);
                 host.font_faces_missing.clear();
-                loaded_any = true;
                 if host.default_face.is_none() {
                     host.default_face = Some(detected);
                 }

@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use tjs2::{native_class, ObjId, TjsThrow, Value, Vm};
 
-use crate::classes::layer_core::{blur_tree, LayerState};
+use crate::classes::layer_core::LayerState;
 use crate::main::host::{arg_i64, arg_str, host_handle};
 
 #[derive(Clone)]
@@ -373,7 +373,7 @@ fn window_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, T
         )
         .ok();
     {
-        let mut st = vm.native_state_mut::<WindowState>(this)?;
+        let st = vm.native_state_mut::<WindowState>(this)?;
         st.draw_device = dev;
     }
     if let Some(h) = host_handle(vm) {
@@ -404,7 +404,7 @@ fn window_add(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThro
     };
     // Reference `tTJSNI_Window::Add`: only registers the object in the
     // window's invalidation vector; it never modifies the layer tree.
-    let mut st = vm.native_state_mut::<WindowState>(this)?;
+    let st = vm.native_state_mut::<WindowState>(this)?;
     if !st.added.contains(&obj) {
         st.added.push(obj);
     }
@@ -417,7 +417,7 @@ fn window_remove(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsT
     };
     // Reference `tTJSNI_Window::Remove`: unregisters from the invalidation
     // vector only.
-    let mut st = vm.native_state_mut::<WindowState>(this)?;
+    let st = vm.native_state_mut::<WindowState>(this)?;
     st.added.retain(|x| *x != obj);
     Ok(Value::Void)
 }
@@ -428,7 +428,7 @@ fn resize_primary_layer(vm: &mut Vm, this: ObjId) {
         Err(_) => return,
     };
     if let Some(pid) = primary {
-        if let Ok(mut l) = vm.native_state_mut::<LayerState>(pid) {
+        if let Ok(l) = vm.native_state_mut::<LayerState>(pid) {
             if l.width != iw || l.height != ih {
                 l.apply_set_size(iw, ih);
             }
@@ -443,7 +443,7 @@ fn window_set_size(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tj
     let w = arg_i64(args, 0).max(0);
     let h = arg_i64(args, 1).max(0);
     {
-        let mut st = vm.native_state_mut::<WindowState>(this)?;
+        let st = vm.native_state_mut::<WindowState>(this)?;
         st.width = w;
         st.height = h;
         st.inner_width = w;
@@ -471,7 +471,7 @@ fn window_set_inner_size(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Val
     let w = arg_i64(args, 0).max(0);
     let h = arg_i64(args, 1).max(0);
     {
-        let mut st = vm.native_state_mut::<WindowState>(this)?;
+        let st = vm.native_state_mut::<WindowState>(this)?;
         st.inner_width = w;
         st.inner_height = h;
         if st.width == 0 || st.height == 0 {
@@ -521,7 +521,7 @@ fn window_set_min_size(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value
     }
     let w = arg_i64(args, 0).max(0);
     let h = arg_i64(args, 1).max(0);
-    let mut st = vm.native_state_mut::<WindowState>(this)?;
+    let st = vm.native_state_mut::<WindowState>(this)?;
     st.min_width = w;
     st.min_height = h;
     Ok(Value::Void)
@@ -533,7 +533,7 @@ fn window_set_max_size(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value
     }
     let w = arg_i64(args, 0).max(0);
     let h = arg_i64(args, 1).max(0);
-    let mut st = vm.native_state_mut::<WindowState>(this)?;
+    let st = vm.native_state_mut::<WindowState>(this)?;
     st.max_width = w;
     st.max_height = h;
     Ok(Value::Void)
@@ -548,7 +548,7 @@ fn window_set_zoom(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tj
     if d <= 0 {
         return Err(TjsThrow::error("invalid parameter"));
     }
-    let mut st = vm.native_state_mut::<WindowState>(this)?;
+    let st = vm.native_state_mut::<WindowState>(this)?;
     st.zoom_num = n;
     st.zoom_den = d;
     Ok(Value::Void)
@@ -599,7 +599,7 @@ pub fn bring_to_front(vm: &mut Vm, this: ObjId) {
             .unwrap_or(false)
         {
             let (w, _) = window_units(vm, cur);
-            if let Ok(mut st) = vm.native_state_mut::<WindowState>(cur) {
+            if let Ok(st) = vm.native_state_mut::<WindowState>(cur) {
                 st.left = w;
                 st.top = 0;
             }
@@ -639,7 +639,7 @@ pub fn window_hidden(vm: &mut Vm, this: ObjId) {
         hb.need_render = true;
     }
     if let Some(n) = next {
-        if let Ok(mut st) = vm.native_state_mut::<WindowState>(n) {
+        if let Ok(st) = vm.native_state_mut::<WindowState>(n) {
             st.left = 0;
             st.top = 0;
         }
@@ -647,7 +647,7 @@ pub fn window_hidden(vm: &mut Vm, this: ObjId) {
 }
 
 fn unregister_window(vm: &mut Vm, this: ObjId) {
-    if let Ok(mut st) = vm.native_state_mut::<WindowState>(this) {
+    if let Ok(st) = vm.native_state_mut::<WindowState>(this) {
         st.visible = false;
         st.closing = true;
     }
@@ -683,7 +683,7 @@ fn unregister_window(vm: &mut Vm, this: ObjId) {
     }
     let _ = fallback;
     if let Some(n) = reset {
-        if let Ok(mut st) = vm.native_state_mut::<WindowState>(n) {
+        if let Ok(st) = vm.native_state_mut::<WindowState>(n) {
             st.left = 0;
             st.top = 0;
         }
@@ -705,7 +705,7 @@ fn window_finalize(vm: &mut Vm, this: ObjId) {
             let _ = vm.invalidate(Value::Object(obj));
         }
     }
-    if let Ok(mut st) = vm.native_state_mut::<WindowState>(this) {
+    if let Ok(st) = vm.native_state_mut::<WindowState>(this) {
         st.added.clear();
         st.root_layers.clear();
         st.primary_layer = None;
@@ -718,7 +718,7 @@ fn window_finalize(vm: &mut Vm, this: ObjId) {
 
 fn close_modal_window(vm: &mut Vm, this: ObjId) -> Result<(), TjsThrow> {
     {
-        let mut st = vm.native_state_mut::<WindowState>(this)?;
+        let st = vm.native_state_mut::<WindowState>(this)?;
         st.modal_result = 2;
         st.closing = true;
         st.visible = false;
@@ -740,9 +740,8 @@ pub fn close_window_native(vm: &mut Vm, this: ObjId) -> Result<(), TjsThrow> {
         return Ok(());
     }
     {
-        let mut st = vm.native_state_mut::<WindowState>(this)?;
+        let st = vm.native_state_mut::<WindowState>(this)?;
         if st.in_modal {
-            drop(st);
             return close_modal_window(vm, this);
         }
         if st.closing || st.program_closing {
@@ -759,7 +758,7 @@ pub fn close_window_native(vm: &mut Vm, this: ObjId) -> Result<(), TjsThrow> {
             .map(|_| ());
     }
     if let Err(e) = run_result {
-        if let Ok(mut st) = vm.native_state_mut::<WindowState>(this) {
+        if let Ok(st) = vm.native_state_mut::<WindowState>(this) {
             st.program_closing = false;
             st.closing = false;
         }
@@ -769,7 +768,7 @@ pub fn close_window_native(vm: &mut Vm, this: ObjId) -> Result<(), TjsThrow> {
         Ok(st) => st.close_query_result.unwrap_or(true),
         Err(_) => return Ok(()),
     };
-    if let Ok(mut st) = vm.native_state_mut::<WindowState>(this) {
+    if let Ok(st) = vm.native_state_mut::<WindowState>(this) {
         st.program_closing = false;
         st.closing = false;
     }
@@ -815,7 +814,7 @@ fn window_bring_to_front(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Va
 
 fn window_show_modal(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
     {
-        let mut st = vm.native_state_mut::<WindowState>(this)?;
+        let st = vm.native_state_mut::<WindowState>(this)?;
         st.modal = true;
         st.in_modal = true;
         st.modal_result = 0;
@@ -832,7 +831,7 @@ fn window_show_modal(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value,
         })
         .unwrap_or(false);
     if terminating {
-        if let Ok(mut st) = vm.native_state_mut::<WindowState>(this) {
+        if let Ok(st) = vm.native_state_mut::<WindowState>(this) {
             st.modal_result = 2;
         }
     } else {
@@ -870,7 +869,7 @@ fn window_show_modal(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value,
                 (hb.terminating, hb.exit_requested)
             };
             if term || exit_req {
-                if let Ok(mut st) = vm.native_state_mut::<WindowState>(this) {
+                if let Ok(st) = vm.native_state_mut::<WindowState>(this) {
                     st.modal_result = 2;
                 }
                 break;
@@ -892,7 +891,7 @@ fn window_show_modal(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value,
         }
         crate::main::input::end_modal_os_input(vm);
     }
-    if let Ok(mut st) = vm.native_state_mut::<WindowState>(this) {
+    if let Ok(st) = vm.native_state_mut::<WindowState>(this) {
         st.in_modal = false;
         st.modal = false;
     }
@@ -974,7 +973,7 @@ fn window_on_close_query(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Val
     let can_close = args.first().map(tjs2::ops::truthy).unwrap_or(true);
     let mut standalone = false;
     {
-        let mut st = vm.native_state_mut::<WindowState>(this)?;
+        let st = vm.native_state_mut::<WindowState>(this)?;
         st.close_query_result = Some(can_close);
         if can_close && !st.program_closing && !st.in_modal && !st.closing {
             standalone = true;
@@ -1072,7 +1071,7 @@ fn window_get_mouse_velocity(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result
 }
 
 fn window_reset_mouse_velocity(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
-    let mut st = vm.native_state_mut::<WindowState>(this)?;
+    let st = vm.native_state_mut::<WindowState>(this)?;
     st.mouse_vel_x = 0.0;
     st.mouse_vel_y = 0.0;
     st.mouse_speed = 0.0;
@@ -1124,7 +1123,7 @@ fn win_on_mouse_move(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, 
     let tick = host_handle(vm)
         .map(|h| h.borrow().tick_ms())
         .unwrap_or(0);
-    if let Ok(mut st) = vm.native_state_mut::<WindowState>(this) {
+    if let Ok(st) = vm.native_state_mut::<WindowState>(this) {
         st.last_mouse_x = arg_i64(args, 0) as f64;
         st.last_mouse_y = arg_i64(args, 1) as f64;
         st.last_mouse_time = tick;
@@ -1171,11 +1170,11 @@ fn win_on_popup_hide(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, 
     win_event_dispatch(vm, this, "onPopupHide", args, &[])
 }
 fn win_on_activate(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
-    vm.native_state_mut::<WindowState>(this).ok().map(|mut s| s.active = true);
+    vm.native_state_mut::<WindowState>(this).ok().map(|s| s.active = true);
     win_event_dispatch(vm, this, "onActivate", args, &[])
 }
 fn win_on_deactivate(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
-    vm.native_state_mut::<WindowState>(this).ok().map(|mut s| s.active = false);
+    vm.native_state_mut::<WindowState>(this).ok().map(|s| s.active = false);
     win_event_dispatch(vm, this, "onDeactivate", args, &[])
 }
 fn win_on_display_rotate(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
@@ -1257,7 +1256,7 @@ fn win_get_caption(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 fn win_set_caption(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let s = tjs2::ops::to_string(&val);
     {
-        let mut st = vm.native_state_mut::<WindowState>(this)?;
+        let st = vm.native_state_mut::<WindowState>(this)?;
         st.caption = s.clone();
         st.title_override = Some(s.clone());
     }
@@ -1320,7 +1319,7 @@ fn win_set_use_mouse_key(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), Tjs
     let tick = host_handle(vm)
         .map(|h| h.borrow().tick_ms() as u64)
         .unwrap_or(0);
-    let mut st = vm.native_state_mut::<WindowState>(this)?;
+    let st = vm.native_state_mut::<WindowState>(this)?;
     st.use_mouse_key = b;
     if b {
         st.mouse_left_emulated_pushed = false;
@@ -1352,7 +1351,7 @@ fn win_get_full_screen(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 fn win_set_full_screen(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let v = tjs2::ops::truthy(&val);
     let prev = {
-        let mut st = vm.native_state_mut::<WindowState>(this)?;
+        let st = vm.native_state_mut::<WindowState>(this)?;
         let prev = st.full_screen;
         st.full_screen = v;
         prev
@@ -1687,7 +1686,7 @@ fn bdd_get_preferred(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 }
 fn bdd_set_preferred(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let v = tjs2::ops::to_integer(&val);
-    let mut st = vm.native_state_mut::<BasicDrawDeviceState>(this)?;
+    let st = vm.native_state_mut::<BasicDrawDeviceState>(this)?;
     st.preferred_drawer = v;
     if v != 0 {
         st.drawer = v;

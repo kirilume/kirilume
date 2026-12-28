@@ -588,7 +588,7 @@ fn apply_frame_to_layers(
     let mut first: Option<ObjId> = None;
     for id in ids {
         if pixels.is_some() {
-            if let Ok(mut ls) = vm.native_state_mut::<LayerState>(id) {
+            if let Ok(ls) = vm.native_state_mut::<LayerState>(id) {
                 let px = pixels.take().unwrap_or_default();
                 ls.image_width = w;
                 ls.image_height = h;
@@ -604,7 +604,7 @@ fn apply_frame_to_layers(
                 .ok()
                 .map(|src| src.pixels.clone());
             if let Some(copy) = copy {
-                if let Ok(mut ls) = vm.native_state_mut::<LayerState>(id) {
+                if let Ok(ls) = vm.native_state_mut::<LayerState>(id) {
                     ls.image_width = w;
                     ls.image_height = h;
                     ls.width = w;
@@ -1174,7 +1174,7 @@ fn ov_get_mode(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 }
 fn ov_set_mode(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let m = tjs2::ops::to_integer(&val);
-    let mut st = vm.native_state_mut::<VideoOverlayState>(this)?;
+    let st = vm.native_state_mut::<VideoOverlayState>(this)?;
     if !st.opened {
         st.mode = m;
     }

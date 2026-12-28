@@ -33,7 +33,7 @@ fn mark_dirty(vm: &mut Vm) {
 }
 
 fn copy_right_blue_to_left_alpha(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     let w = st.image_width;
     let h = st.image_height;
     if w <= 0 || h <= 0 || st.pixels.len() < (w * h * 4) as usize {
@@ -50,13 +50,12 @@ fn copy_right_blue_to_left_alpha(vm: &mut Vm, this: ObjId, _args: &[Value]) -> R
         }
     }
     st.touch_image();
-    drop(st);
     mark_dirty(vm);
     Ok(Value::Void)
 }
 
 fn copy_bottom_blue_to_top_alpha(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     let w = st.image_width;
     let h = st.image_height;
     if w <= 0 || h <= 0 || st.pixels.len() < (w * h * 4) as usize {
@@ -74,13 +73,12 @@ fn copy_bottom_blue_to_top_alpha(vm: &mut Vm, this: ObjId, _args: &[Value]) -> R
         }
     }
     st.touch_image();
-    drop(st);
     mark_dirty(vm);
     Ok(Value::Void)
 }
 
 fn fill_alpha(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     let w = st.image_width;
     let h = st.image_height;
     if w <= 0 || h <= 0 || st.pixels.len() < (w * h * 4) as usize {
@@ -91,7 +89,6 @@ fn fill_alpha(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThr
         st.pixels[i * 4 + 3] = 0xff;
     }
     st.touch_image();
-    drop(st);
     mark_dirty(vm);
     Ok(Value::Void)
 }
@@ -105,7 +102,7 @@ fn copy_alpha_to_province(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Va
     let Some((w, h)) = layer_size(vm, this) else {
         return Err(TjsThrow::error("src must be Layer."));
     };
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     if st.province.is_empty() || st.province_w <= 0 || st.province_h <= 0 {
         return Err(TjsThrow::error("dst has no province image."));
     }
@@ -137,7 +134,6 @@ fn copy_alpha_to_province(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Va
         }
     }
     st.touch_image();
-    drop(st);
     mark_dirty(vm);
     Ok(Value::Void)
 }
@@ -177,7 +173,7 @@ fn clip_alpha_rect(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tj
         Ok(st) => st.pixels.clone(),
         Err(_) => return Err(TjsThrow::error("src must be Layer.")),
     };
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     if st.pixels.len() < (diw * dih * 4) as usize {
         return Err(TjsThrow::error("Layer has no images."));
     }
@@ -283,7 +279,6 @@ fn clip_alpha_rect(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tj
     }
     if modified {
         st.touch_image();
-        drop(st);
         mark_dirty(vm);
     }
     Ok(Value::Void)
@@ -302,7 +297,7 @@ fn fill_by_province(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, T
     let Some((w, h)) = layer_size(vm, this) else {
         return Err(TjsThrow::error("must be Layer."));
     };
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     if st.province.is_empty() || st.province_w <= 0 || st.province_h <= 0 {
         return Err(TjsThrow::error("no province image."));
     }
@@ -326,7 +321,6 @@ fn fill_by_province(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, T
         }
     }
     st.touch_image();
-    drop(st);
     mark_dirty(vm);
     Ok(Value::Void)
 }

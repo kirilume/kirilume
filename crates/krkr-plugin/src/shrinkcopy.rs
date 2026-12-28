@@ -348,7 +348,7 @@ fn layer_shrink_copy(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, 
     let unit = hu * vu;
 
     {
-        let mut st = vm.native_state_mut::<LayerState>(this)?;
+        let st = vm.native_state_mut::<LayerState>(this)?;
         let dpch = diw * 4;
         if st.pixels.len() < (diw * dih * 4) as usize {
             return Err(TjsThrow::error("invalid layer buffer"));
@@ -494,7 +494,7 @@ fn layer_shrink_copy_fast(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Va
     let spch = siw * 4;
     let dpch = diw * 4;
     {
-        let mut st = vm.native_state_mut::<LayerState>(this)?;
+        let st = vm.native_state_mut::<LayerState>(this)?;
         if st.image_width != diw || st.image_height != dih {
             st.resize_image(diw, dih);
         }

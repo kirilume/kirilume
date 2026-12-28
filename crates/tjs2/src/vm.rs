@@ -391,7 +391,7 @@ impl Vm {
     }
 
     fn with_storage_hooks<R>(&mut self, f: impl FnOnce(&mut Vm, &StorageHooks) -> R) -> Option<R> {
-        let mut hooks = self.storage_hooks.take()?;
+        let hooks = self.storage_hooks.take()?;
         let r = f(self, &hooks);
         self.storage_hooks = Some(hooks);
         Some(r)

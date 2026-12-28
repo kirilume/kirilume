@@ -37,15 +37,15 @@ fn stretch_copy_aa(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tj
     if args.len() < 9 {
         return Err(TjsThrow::error("too few arguments"));
     }
-    let mut d_left = arg_int(args, 0);
-    let mut d_top = arg_int(args, 1);
+    let d_left = arg_int(args, 0);
+    let d_top = arg_int(args, 1);
     let mut d_width = arg_int(args, 2);
     let mut d_height = arg_int(args, 3);
     let src_id = args[4]
         .as_object()
         .ok_or_else(|| TjsThrow::error("source must be Layer."))?;
-    let mut s_left = arg_int(args, 5);
-    let mut s_top = arg_int(args, 6);
+    let s_left = arg_int(args, 5);
+    let s_top = arg_int(args, 6);
     let mut s_width = arg_int(args, 7);
     let mut s_height = arg_int(args, 8);
 
@@ -108,7 +108,7 @@ fn stretch_copy_aa(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tj
     }
 
     {
-        let mut dst = vm.native_state_mut::<LayerState>(this)?;
+        let dst = vm.native_state_mut::<LayerState>(this)?;
         if dst.pixels.len() < (d_iw * d_ih * 4) as usize {
             return Err(TjsThrow::error("dest must be Layer."));
         }

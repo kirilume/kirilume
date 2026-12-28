@@ -495,7 +495,7 @@ fn avg_packed(x: u32, y: u32) -> u32 {
 }
 
 #[inline]
-fn avg(a: u32, b: u32, c: u32, v: u32) -> u32 {
+fn avg(a: u32, b: u32, _c: u32, v: u32) -> u32 {
     packed_bytes_add(avg_packed(a, b), v)
 }
 
@@ -673,7 +673,7 @@ fn decode_tlg6(bytes: &[u8], start: usize) -> Result<ImageRgba, ImageError> {
         let mut pbytes = vec![0u8; pixel_count * 4];
         for c in 0..colors {
             let bit_length_raw = r.read_i32()?;
-            let method = (bit_length_raw >> 30) & 3;
+            let _method = (bit_length_raw >> 30) & 3;
             let bit_length = (bit_length_raw & 0x3fffffff) as usize;
             let byte_length = (bit_length + 7) / 8;
             let pool = r.read_bytes(byte_length)?;

@@ -42,11 +42,6 @@ impl<'a> Reader<'a> {
         Ok(self.take(1)?[0])
     }
 
-    fn u16(&mut self) -> Result<u16, ()> {
-        let b = self.take(2)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
-    }
-
     fn u32(&mut self) -> Result<u32, ()> {
         let b = self.take(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -1083,7 +1078,7 @@ fn layer_copy_raster(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, 
     if sw != dw || sh != dh || sw <= 0 || sh <= 0 {
         return Ok(Value::Void);
     }
-    let mut st = vm.native_state_mut::<LayerState>(this)?;
+    let st = vm.native_state_mut::<LayerState>(this)?;
     let w = st.image_width as usize;
     let h = st.image_height as usize;
     if spx.len() < w * h * 4 || st.pixels.len() < w * h * 4 {
@@ -1116,7 +1111,6 @@ fn layer_copy_raster(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, 
         }
     }
     st.touch_image();
-    drop(st);
     if let Some(h) = host_handle(vm) {
         h.borrow_mut().need_render = true;
     }

@@ -1,9 +1,26 @@
-# Kirilume
+<div align="center">
+  <img src="launcher/kirilume-ui/assets/icon.png" width="120" alt="Kirilume logo" />
+  <h1>Kirilume</h1>
+  <p><b>用 Rust 实现的 Kirikiri（krkr / XP3 + TJS2）视觉小说引擎</b><br/>可直接运行原版游戏与脚本。</p>
+  <p>
+    <a href="https://github.com/kirilume/kirilume/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/kirilume/kirilume/build.yml?branch=main&style=flat-square&logo=github&label=build" alt="Build status" /></a>
+    <a href="https://github.com/kirilume/kirilume/commits/main"><img src="https://img.shields.io/github/last-commit/kirilume/kirilume?style=flat-square&logo=git" alt="Last commit" /></a>
+    <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-1.70%2B-orange?style=flat-square&logo=rust" alt="Rust 1.70+" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="License: MIT" /></a>
+  </p>
+  <p>
+    <img src="https://img.shields.io/badge/Windows-x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows x64" />
+    <img src="https://img.shields.io/badge/Linux-x64%20AppImage-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux x64 AppImage" />
+    <img src="https://img.shields.io/badge/macOS-arm64-000000?style=flat-square&logo=apple&logoColor=white" alt="macOS arm64" />
+    <img src="https://img.shields.io/badge/Android-arm64%20APK-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android arm64 APK" />
+  </p>
+</div>
 
-Kirilume —— 用 Rust 实现的 Kirikiri（krkr，XP3 + TJS2 视觉小说引擎），可直接运行原版游戏与脚本。
+---
+
 桌面与 Android 启动器见 [`launcher/`](launcher/README.md)。
 
-## Crate 布局
+## 🧱 Crate 布局
 
 | crate | 作用 |
 |---|---|
@@ -15,10 +32,33 @@ Kirilume —— 用 Rust 实现的 Kirikiri（krkr，XP3 + TJS2 视觉小说引�
 
 设计约定：`tjs2` 是自包含的脚本运行时，**刻意保持零外部依赖**；解码库、平台库等只属于其他 crate。
 
-## 快速开始
+## 🚀 快速开始
+
+### 下载
+
+CI 在 PR / push / tag 时构建各平台产物，在 Actions run 的 **Artifacts** 中下载：
+
+| 平台 | Artifact | 内容 |
+|---|---|---|
+| Windows x64 | `kirilume-windows-x64` | `kirilume-launcher.exe`、`kirilume.exe`、`ffmpeg.dll` |
+| Linux x64 | `kirilume-linux-x64` | `kirilume-linux-x64.AppImage`、`kirilume-linux-x64.tar.gz` |
+| macOS arm64 | `kirilume-macos-arm64` | `kirilume-macos-arm64.tar.gz`（启动器、CLI、`libffmpeg.dylib`） |
+| Android arm64 | `kirilume-android-arm64` | `kirilume-android-arm64.apk` |
+
+### 构建
 
 ```bash
 cargo test --workspace                                   # 单元 + 脚本测试
+cargo build --release --workspace                        # CLI：target/release/kirilume(.exe)
+
+cd launcher
+cargo build -p kirilume-ui --release                     # 启动器：target/release/kirilume-launcher(.exe)
+```
+
+Linux 桌面依赖：`pkg-config libasound2-dev libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev`；Android 打包见 [`launcher/README.md`](launcher/README.md#android)。
+FFmpeg 运行时库不随仓库提交，CI 构建时自动打包；本地可用 `scripts/ci/build-ffmpeg-*.sh` 构建后放到可执行文件旁。
+
+```bash
 cargo run --bin kirilume -- check path/to/scripts        # 批量编译检查 TJS2
 cargo run --bin kirilume -- run path/to/script.tjs --print-result
 cargo run --bin kirilume -- image path/to/pic.png
@@ -27,7 +67,7 @@ cargo run --bin kirilume -- run-data path/to/game_dir_or_data.xp3
 
 > 无参数启动或把游戏目录 / `.xp3` 拖到 exe 上也可直接运行；`-offscreen` / `-silent` 可静默运行。
 
-## 文档
+## 📚 文档
 
 | 文档 | 内容 |
 |---|---|
@@ -37,3 +77,11 @@ cargo run --bin kirilume -- run-data path/to/game_dir_or_data.xp3
 | [docs/rendering.md](docs/rendering.md) | 图层合成、转场、GPU 呈现、DrawDevice、E-mote、图片/字体/音频/视频 |
 | [docs/filesystem.md](docs/filesystem.md) | XP3 归档、存储解析顺序、虚拟介质、过滤钩子、XP3 示例工具 |
 | [docs/cli-and-env.md](docs/cli-and-env.md) | CLI 子命令、构建与测试、环境变量与调试开关 |
+
+## 🤝 贡献
+
+欢迎 Issue 和 PR。Issue 请使用模板；PR 需通过 CI。
+
+## 📄 许可证
+
+[MIT](LICENSE)。Kirilume 是独立重实现，与原版 Kirikiri 的权利方无关；请使用合法获取的游戏资源。

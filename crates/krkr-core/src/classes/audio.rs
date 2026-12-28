@@ -343,7 +343,7 @@ fn wsb_open(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow>
         None => (Vec::new(), None, None),
     };
     {
-        let mut st = vm.native_state_mut::<WaveSoundBufferState>(this)?;
+        let st = vm.native_state_mut::<WaveSoundBufferState>(this)?;
         st.storage = name;
         st.pcm = Some(Arc::new(pcm.samples));
         st.channels = channels;
@@ -367,7 +367,7 @@ fn wsb_open(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow>
 
 fn wsb_stop_voice(vm: &mut Vm, this: ObjId, reset_position: bool) -> Result<(), TjsThrow> {
     let vid = {
-        let mut st = vm.native_state_mut::<WaveSoundBufferState>(this)?;
+        let st = vm.native_state_mut::<WaveSoundBufferState>(this)?;
         let vid = st.voice_id.take();
         if reset_position {
             st.sample_position = 0;
@@ -387,7 +387,7 @@ fn wsb_stop_voice(vm: &mut Vm, this: ObjId, reset_position: bool) -> Result<(), 
 /// PCM/loop/filter data and reset the status to unload.
 fn wsb_clear(vm: &mut Vm, this: ObjId) -> Result<(), TjsThrow> {
     let (vid, prev_status) = {
-        let mut st = vm.native_state_mut::<WaveSoundBufferState>(this)?;
+        let st = vm.native_state_mut::<WaveSoundBufferState>(this)?;
         (st.voice_id.take(), st.status.clone())
     };
     if let Some(id) = vid {
@@ -400,7 +400,7 @@ fn wsb_clear(vm: &mut Vm, this: ObjId) -> Result<(), TjsThrow> {
     if prev_status != "unload" && prev_status != "stop" {
         wsb_set_status(vm, this, "stop")?;
     }
-    if let Ok(mut st) = vm.native_state_mut::<WaveSoundBufferState>(this) {
+    if let Ok(st) = vm.native_state_mut::<WaveSoundBufferState>(this) {
         st.fade = None;
         st.opened = false;
         st.storage.clear();
@@ -425,7 +425,7 @@ fn wsb_clear(vm: &mut Vm, this: ObjId) -> Result<(), TjsThrow> {
 /// Native `tTJSNI_WaveSoundBuffer::Invalidate`.
 fn wave_finalize(vm: &mut Vm, this: ObjId) {
     let (vid, flags_obj) = match vm.native_state_mut::<WaveSoundBufferState>(this) {
-        Ok(mut st) => {
+        Ok(st) => {
             let vid = st.voice_id.take();
             let flags_obj = st.flags_obj.take();
             st.fade = None;
@@ -453,7 +453,7 @@ fn wave_finalize(vm: &mut Vm, this: ObjId) {
         }
     }
     if let Some(fid) = flags_obj {
-        if let Ok(mut fs) = vm.native_state_mut::<WaveFlagsState>(fid) {
+        if let Ok(fs) = vm.native_state_mut::<WaveFlagsState>(fid) {
             fs.buffer = None;
         }
     }
@@ -507,7 +507,7 @@ fn wsb_play(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow
         hb.audio.add_voice(voice)
     };
     {
-        let mut st = vm.native_state_mut::<WaveSoundBufferState>(this)?;
+        let st = vm.native_state_mut::<WaveSoundBufferState>(this)?;
         st.voice_id = Some(vid);
         st.sample_position = start_pos;
         st.last_sample_position = start_pos;
@@ -545,14 +545,13 @@ fn wsb_fade(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow>
     let now = host_handle(vm).map(|h| h.borrow().tick_ms()).unwrap_or(0);
     let cur_vol = vm.native_state::<WaveSoundBufferState>(this)?.volume;
     // stop current fade without event if already fading
-    let mut st = vm.native_state_mut::<WaveSoundBufferState>(this)?;
+    let st = vm.native_state_mut::<WaveSoundBufferState>(this)?;
     let delta = (to - cur_vol) * BEAT_MS / time.max(1);
     let count = time / BEAT_MS;
     let mut blank_left = delay;
     if count == 0 && blank_left == 0 {
         st.volume = to;
         st.fade = None;
-        drop(st);
         push_voice_params(vm, this)?;
         wsb_fire_fade_completed(vm, this)?;
         return Ok(Value::Void);
@@ -570,7 +569,7 @@ fn wsb_fade(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow>
 
 fn wsb_stop_fade(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
     let target = {
-        let mut st = vm.native_state_mut::<WaveSoundBufferState>(this)?;
+        let st = vm.native_state_mut::<WaveSoundBufferState>(this)?;
         if let Some(f) = st.fade.take() {
             st.volume = f.target;
             Some(())
@@ -586,7 +585,7 @@ fn wsb_stop_fade(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, Tjs
 }
 
 fn wsb_reset(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
-    if let Ok(mut st) = vm.native_state_mut::<WaveSoundBufferState>(this) {
+    if let Ok(st) = vm.native_state_mut::<WaveSoundBufferState>(this) {
         st.fade = None;
     }
     Ok(Value::Void)
@@ -600,7 +599,7 @@ fn wsb_set_pos(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThr
     if args.len() < 3 {
         return Err(TjsThrow::error("too few arguments"));
     }
-    let mut st = vm.native_state_mut::<WaveSoundBufferState>(this)?;
+    let st = vm.native_state_mut::<WaveSoundBufferState>(this)?;
     st.pos_x = arg_real(args, 0, 0.0);
     st.pos_y = arg_real(args, 1, 0.0);
     st.pos_z = arg_real(args, 2, 0.0);
@@ -714,20 +713,6 @@ fn wsb_on_label(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsTh
 
 // properties
 
-fn wsb_prop_i64<F: Fn(&WaveSoundBufferState) -> i64 + Copy + 'static>(
-    _vm: &mut Vm,
-    _this: ObjId,
-) -> Result<Value, TjsThrow> {
-    Err(TjsThrow::error("internal"))
-}
-
-macro_rules! wsb_ro_prop {
-    ($g:ident, $f:ident) => {
-        fn $g(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
-            Ok(Value::Integer(vm.native_state::<WaveSoundBufferState>(this)?.$f))
-        }
-    };
-}
 macro_rules! wsb_rw_prop {
     ($g:ident, $s:ident, $f:ident, $after:expr) => {
         fn $g(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
@@ -818,7 +803,7 @@ fn wsb_set_sample_position_impl(vm: &mut Vm, this: ObjId, pos: i64) -> Result<()
             }
         }
     }
-    let mut st = vm.native_state_mut::<WaveSoundBufferState>(this)?;
+    let st = vm.native_state_mut::<WaveSoundBufferState>(this)?;
     st.sample_position = pos;
     st.last_sample_position = pos;
     Ok(())
@@ -1002,7 +987,7 @@ fn wf_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsTh
         .ok_or_else(|| TjsThrow::error("please specify a WaveSoundBuffer"))?;
     vm.native_state::<WaveSoundBufferState>(buf)
         .map_err(|_| TjsThrow::error("please specify a WaveSoundBuffer"))?;
-    let mut st = vm.native_state_mut::<WaveFlagsState>(this)?;
+    let st = vm.native_state_mut::<WaveFlagsState>(this)?;
     st.buffer = Some(buf);
     Ok(Value::Void)
 }
@@ -1010,7 +995,7 @@ fn wf_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsTh
 fn wf_reset(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
     let buf = vm.native_state::<WaveFlagsState>(this)?.buffer;
     if let Some(buf) = buf {
-        if let Ok(mut ws) = vm.native_state_mut::<WaveSoundBufferState>(buf) {
+        if let Ok(ws) = vm.native_state_mut::<WaveSoundBufferState>(buf) {
             ws.flags = [0; WAVE_FLAG_COUNT];
         }
     }
@@ -1018,7 +1003,7 @@ fn wf_reset(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow
 }
 
 fn wave_flags_finalize(vm: &mut Vm, this: ObjId) {
-    if let Ok(mut st) = vm.native_state_mut::<WaveFlagsState>(this) {
+    if let Ok(st) = vm.native_state_mut::<WaveFlagsState>(this) {
         st.buffer = None;
     }
 }
@@ -1042,7 +1027,7 @@ macro_rules! wave_flag_pair {
             let v = tjs2::ops::to_integer(&val).clamp(0, WAVE_FLAG_MAX);
             let buf = vm.native_state::<WaveFlagsState>(this)?.buffer;
             if let Some(buf) = buf {
-                if let Ok(mut ws) = vm.native_state_mut::<WaveSoundBufferState>(buf) {
+                if let Ok(ws) = vm.native_state_mut::<WaveSoundBufferState>(buf) {
                     ws.flags[$n] = v;
                 }
             }
@@ -1345,7 +1330,7 @@ fn cdda_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tjs
         return Err(TjsThrow::error("too few arguments"));
     }
     let owner = arg(args, 0);
-    if let Ok(mut st) = vm.native_state_mut::<CddaState>(this) {
+    if let Ok(st) = vm.native_state_mut::<CddaState>(this) {
         *st = cdda_default();
         st.action_owner = owner;
     }
@@ -1359,7 +1344,7 @@ fn cdda_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tjs
 }
 
 fn cdda_finalize(vm: &mut Vm, this: ObjId) {
-    if let Ok(mut st) = vm.native_state_mut::<CddaState>(this) {
+    if let Ok(st) = vm.native_state_mut::<CddaState>(this) {
         st.playing = false;
         st.status = "unload".to_string();
         st.base_pos = 0;
@@ -1386,7 +1371,7 @@ fn cdda_open(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow
         }
     }
     {
-        let mut st = vm.native_state_mut::<CddaState>(this)?;
+        let st = vm.native_state_mut::<CddaState>(this)?;
         st.track = track;
         st.playing = false;
         st.base_pos = 0;
@@ -1400,7 +1385,7 @@ fn cdda_open(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow
 fn cdda_play(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
     let now = host_handle(vm).map(|h| h.borrow().tick_ms()).unwrap_or(0);
     {
-        let mut st = vm.native_state_mut::<CddaState>(this)?;
+        let st = vm.native_state_mut::<CddaState>(this)?;
         st.playing = true;
         st.start_ms = now - st.base_pos;
         st.base_pos = 0;
@@ -1411,7 +1396,7 @@ fn cdda_play(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThro
 
 fn cdda_stop(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
     {
-        let mut st = vm.native_state_mut::<CddaState>(this)?;
+        let st = vm.native_state_mut::<CddaState>(this)?;
         st.playing = false;
         st.base_pos = 0;
         st.start_ms = 0;
@@ -1435,13 +1420,12 @@ fn cdda_fade(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow
     }
     let now = host_handle(vm).map(|h| h.borrow().tick_ms()).unwrap_or(0);
     let cur = vm.native_state::<CddaState>(this)?.volume;
-    let mut st = vm.native_state_mut::<CddaState>(this)?;
+    let st = vm.native_state_mut::<CddaState>(this)?;
     let delta = (to - cur) * BEAT_MS / time.max(1);
     let count = time / BEAT_MS;
     if count == 0 && delay == 0 {
         st.volume = to;
         st.fade = None;
-        drop(st);
         cdda_fire_fade(vm, this)?;
         return Ok(Value::Void);
     }
@@ -1451,7 +1435,7 @@ fn cdda_fade(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow
 
 fn cdda_stop_fade(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
     let had = {
-        let mut st = vm.native_state_mut::<CddaState>(this)?;
+        let st = vm.native_state_mut::<CddaState>(this)?;
         if let Some(f) = st.fade.take() {
             st.volume = f.target;
             true
@@ -1490,7 +1474,7 @@ fn cdda_get_position(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 fn cdda_set_position(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let pos = tjs2::ops::to_integer(&val).max(0);
     let now = host_handle(vm).map(|h| h.borrow().tick_ms()).unwrap_or(0);
-    let mut st = vm.native_state_mut::<CddaState>(this)?;
+    let st = vm.native_state_mut::<CddaState>(this)?;
     st.base_pos = pos;
     st.start_ms = now;
     Ok(())
@@ -1501,7 +1485,7 @@ fn cdda_get_paused(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 fn cdda_set_paused(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let b = tjs2::ops::truthy(&val);
     let now = host_handle(vm).map(|h| h.borrow().tick_ms()).unwrap_or(0);
-    let mut st = vm.native_state_mut::<CddaState>(this)?;
+    let st = vm.native_state_mut::<CddaState>(this)?;
     if st.paused != b {
         if b {
             if st.playing {
@@ -1595,7 +1579,7 @@ fn midi_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tjs
         return Err(TjsThrow::error("too few arguments"));
     }
     let owner = arg(args, 0);
-    if let Ok(mut st) = vm.native_state_mut::<MidiState>(this) {
+    if let Ok(st) = vm.native_state_mut::<MidiState>(this) {
         st.cdda = cdda_default();
         st.cdda.action_owner = owner;
     }
@@ -1609,7 +1593,7 @@ fn midi_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tjs
 }
 
 fn midi_finalize(vm: &mut Vm, this: ObjId) {
-    if let Ok(mut st) = vm.native_state_mut::<MidiState>(this) {
+    if let Ok(st) = vm.native_state_mut::<MidiState>(this) {
         st.opened = false;
         st.cdda.playing = false;
         st.cdda.status = "unload".to_string();
@@ -1747,7 +1731,7 @@ fn midi_open(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow
         .ok_or_else(|| TjsThrow::error(format!("storage '{}' was not found", name)))?;
     let total = parse_smf_duration_ms(&bytes);
     {
-        let mut st = vm.native_state_mut::<MidiState>(this)?;
+        let st = vm.native_state_mut::<MidiState>(this)?;
         st.opened = true;
         st.cdda.track = 0;
         st.cdda.total_time = total;
@@ -1768,9 +1752,9 @@ fn cdda_set_status_generic(vm: &mut Vm, this: ObjId, s: &str) -> Result<(), TjsT
     if cur == s {
         return Ok(());
     }
-    if let Ok(mut m) = vm.native_state_mut::<MidiState>(this) {
+    if let Ok(m) = vm.native_state_mut::<MidiState>(this) {
         m.cdda.status = s.to_string();
-    } else if let Ok(mut c) = vm.native_state_mut::<CddaState>(this) {
+    } else if let Ok(c) = vm.native_state_mut::<CddaState>(this) {
         c.status = s.to_string();
     }
     if vm.arena.get(this).is_some() {
@@ -1782,7 +1766,7 @@ fn cdda_set_status_generic(vm: &mut Vm, this: ObjId, s: &str) -> Result<(), TjsT
 fn midi_play(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
     let now = host_handle(vm).map(|h| h.borrow().tick_ms()).unwrap_or(0);
     {
-        let mut st = vm.native_state_mut::<MidiState>(this)?;
+        let st = vm.native_state_mut::<MidiState>(this)?;
         st.cdda.playing = true;
         st.cdda.start_ms = now;
         st.cdda.base_pos = 0;
@@ -1792,7 +1776,7 @@ fn midi_play(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThro
 }
 fn midi_stop(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
     {
-        let mut st = vm.native_state_mut::<MidiState>(this)?;
+        let st = vm.native_state_mut::<MidiState>(this)?;
         st.cdda.playing = false;
         st.cdda.base_pos = 0;
         st.cdda.start_ms = 0;
@@ -1814,13 +1798,12 @@ fn midi_fade(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow
         return Err(TjsThrow::error("invalid parameter"));
     }
     let now = host_handle(vm).map(|h| h.borrow().tick_ms()).unwrap_or(0);
-    let mut st = vm.native_state_mut::<MidiState>(this)?;
+    let st = vm.native_state_mut::<MidiState>(this)?;
     let delta = (to - st.cdda.volume) * BEAT_MS / time.max(1);
     let count = time / BEAT_MS;
     if count == 0 && delay == 0 {
         st.cdda.volume = to;
         st.cdda.fade = None;
-        drop(st);
         let _ = vm.call_method(Value::Object(this), "onFadeCompleted", Vec::new());
         return Ok(Value::Void);
     }
@@ -1829,7 +1812,7 @@ fn midi_fade(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow
 }
 fn midi_stop_fade(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
     let had = {
-        let mut st = vm.native_state_mut::<MidiState>(this)?;
+        let st = vm.native_state_mut::<MidiState>(this)?;
         if let Some(f) = st.cdda.fade.take() {
             st.cdda.volume = f.target;
             true
@@ -1869,7 +1852,7 @@ fn midi_get_position(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 fn midi_set_position(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let pos = tjs2::ops::to_integer(&val).max(0);
     let now = host_handle(vm).map(|h| h.borrow().tick_ms()).unwrap_or(0);
-    let mut st = vm.native_state_mut::<MidiState>(this)?;
+    let st = vm.native_state_mut::<MidiState>(this)?;
     st.cdda.base_pos = pos;
     st.cdda.start_ms = now;
     Ok(())
@@ -1880,7 +1863,7 @@ fn midi_get_paused(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 fn midi_set_paused(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
     let b = tjs2::ops::truthy(&val);
     let now = host_handle(vm).map(|h| h.borrow().tick_ms()).unwrap_or(0);
-    let mut st = vm.native_state_mut::<MidiState>(this)?;
+    let st = vm.native_state_mut::<MidiState>(this)?;
     if st.cdda.paused != b {
         if b && st.cdda.playing {
             st.cdda.base_pos += (now - st.cdda.start_ms).max(0);
@@ -2040,7 +2023,7 @@ fn poll_wsb(vm: &mut Vm, id: ObjId, now: i64) -> Result<(), TjsThrow> {
             Some((pos, false)) => {
                 let cur = pos.round() as i64;
                 let labels: Vec<(String, i64)> = {
-                    let mut st = vm.native_state_mut::<WaveSoundBufferState>(id)?;
+                    let st = vm.native_state_mut::<WaveSoundBufferState>(id)?;
                     let labels = st.labels.clone();
                     let last = st.last_sample_position;
                     st.sample_position = cur;
@@ -2065,7 +2048,7 @@ fn poll_wsb(vm: &mut Vm, id: ObjId, now: i64) -> Result<(), TjsThrow> {
                 if let Some(h) = host_handle(vm) {
                     h.borrow_mut().audio.remove_voice(vid);
                 }
-                if let Ok(mut st) = vm.native_state_mut::<WaveSoundBufferState>(id) {
+                if let Ok(st) = vm.native_state_mut::<WaveSoundBufferState>(id) {
                     st.voice_id = None;
                     st.sample_position = 0;
                     st.last_sample_position = 0;
@@ -2080,13 +2063,12 @@ fn poll_wsb(vm: &mut Vm, id: ObjId, now: i64) -> Result<(), TjsThrow> {
     // Fade processing is independent of playback end (reference
     // tTJSNI_BaseSoundBuffer::TimerBeatHandler runs before the stop check).
     let completed = {
-        let Some(mut st) = vm.native_state_mut::<WaveSoundBufferState>(id).ok() else { return Ok(()) };
+        let Some(st) = vm.native_state_mut::<WaveSoundBufferState>(id).ok() else { return Ok(()) };
         let mut vol = st.volume;
         let done = fade_tick(&mut st.fade, &mut vol, now);
         let changed = vol != st.volume;
         st.volume = vol;
         if done || changed {
-            drop(st);
             let _ = push_voice_params(vm, id);
             done
         } else {
@@ -2101,7 +2083,7 @@ fn poll_wsb(vm: &mut Vm, id: ObjId, now: i64) -> Result<(), TjsThrow> {
 
 fn poll_cdda(vm: &mut Vm, id: ObjId, now: i64) -> Result<(), TjsThrow> {
     let (done, changed) = {
-        let Ok(mut st) = vm.native_state_mut::<CddaState>(id) else { return Ok(()) };
+        let Ok(st) = vm.native_state_mut::<CddaState>(id) else { return Ok(()) };
         let mut vol = st.volume;
         let done = fade_tick(&mut st.fade, &mut vol, now);
         let changed = vol != st.volume;
@@ -2112,7 +2094,6 @@ fn poll_cdda(vm: &mut Vm, id: ObjId, now: i64) -> Result<(), TjsThrow> {
                 st.playing = false;
                 st.base_pos = 0;
                 st.start_ms = 0;
-                drop(st);
                 let _ = cdda_set_status(vm, id, "stop");
                 // continue to fade? handled below
                 return Ok(());
@@ -2131,7 +2112,7 @@ fn poll_cdda(vm: &mut Vm, id: ObjId, now: i64) -> Result<(), TjsThrow> {
 
 fn poll_midi(vm: &mut Vm, id: ObjId, now: i64) -> Result<(), TjsThrow> {
     let done = {
-        let Ok(mut st) = vm.native_state_mut::<MidiState>(id) else { return Ok(()) };
+        let Ok(st) = vm.native_state_mut::<MidiState>(id) else { return Ok(()) };
         let mut vol = st.cdda.volume;
         let done = fade_tick(&mut st.cdda.fade, &mut vol, now);
         st.cdda.volume = vol;
@@ -2141,7 +2122,6 @@ fn poll_midi(vm: &mut Vm, id: ObjId, now: i64) -> Result<(), TjsThrow> {
                 st.cdda.playing = false;
                 st.cdda.base_pos = 0;
                 st.cdda.start_ms = 0;
-                drop(st);
                 let _ = cdda_set_status_generic(vm, id, "stop");
                 return Ok(());
             }

@@ -254,7 +254,7 @@ fn perspective_copy(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, T
     }
 
     {
-        let mut dst = vm.native_state_mut::<LayerState>(this)?;
+        let dst = vm.native_state_mut::<LayerState>(this)?;
         if dst.pixels.len() < (diw * dih * 4) as usize {
             return Err(TjsThrow::error("dest must be Layer."));
         }

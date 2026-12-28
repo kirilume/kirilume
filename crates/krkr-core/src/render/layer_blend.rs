@@ -617,8 +617,8 @@ fn ps_alpha_blend(d: u32, s: u32, a: u32) -> u32 {
     let d2 = d & 0x0000ff00;
     let s1 = s & 0x00ff00ff;
     let s2 = s & 0x0000ff00;
-    ((((s1.wrapping_sub(d1).wrapping_mul(a) >> 8).wrapping_add(d1)) & 0x00ff00ff)
-        | (((s2.wrapping_sub(d2).wrapping_mul(a) >> 8).wrapping_add(d2)) & 0x0000ff00))
+    (((s1.wrapping_sub(d1).wrapping_mul(a) >> 8).wrapping_add(d1)) & 0x00ff00ff)
+        | (((s2.wrapping_sub(d2).wrapping_mul(a) >> 8).wrapping_add(d2)) & 0x0000ff00)
 }
 
 #[inline]
@@ -809,8 +809,8 @@ fn ps_diff5_blend(d: u32, s: u32, a: u32) -> u32 {
 
 #[inline]
 fn ps_exclusion_blend(d: u32, s: u32, a: u32) -> u32 {
-    let sd1 = (((((d >> 16) & 0xff).wrapping_mul((s & 0x00ff0000) >> 7)) & 0x01ff0000)
-        | (((d & 0xff).wrapping_mul(s & 0x000000ff)) >> 7));
+    let sd1 = ((((d >> 16) & 0xff).wrapping_mul((s & 0x00ff0000) >> 7)) & 0x01ff0000)
+        | (((d & 0xff).wrapping_mul(s & 0x000000ff)) >> 7);
     let sd2 = (((((d >> 8) & 0xff).wrapping_mul(s & 0x0000ff00)) & 0x00ff8000)) >> 7;
     ((((s & 0x00ff00ff).wrapping_sub(sd1).wrapping_mul(a) >> 8).wrapping_add(d & 0x00ff00ff))
         & 0x00ff00ff)

@@ -1,16 +1,30 @@
 name: Build
 
-# PRs and pushes build all release artifacts; the APK/exe bundles include a
-# self-contained FFmpeg 6.1 (libffmpeg.so / ffmpeg.dll) built in CI.
+# PRs and pushes build release artifacts; the APK/exe bundles include a
+# self-contained FFmpeg 6.1 runtime library (libffmpeg.so / libffmpeg.dylib /
+# ffmpeg.dll) built once in CI and reused via actions/cache. Docs-only changes
+# and draft PRs skip the platform builds; the final `CI` gate job always
+# reports and is the required check for merging (main branch protection).
 on:
   pull_request:
+    # ready_for_review re-runs CI when a draft PR becomes ready.
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
     tags: ["v*"]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
   workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  # Any rustc warning (including deprecations) fails the build, so PRs cannot
+  # be merged with warnings.
+  RUSTFLAGS: -D warnings
 
 concurrency:
   group: build-${{ github.event_name }}-${{ github.ref }}
@@ -18,11 +32,47 @@ concurrency:
 
 jobs:
   # ---------------------------------------------------------------------------
+  # Decides whether the platform builds run (docs-only PRs skip them) so the
+  # `CI` gate below can always report a conclusion for branch protection.
+  # ---------------------------------------------------------------------------
+  changes:
+    name: Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      build: ${{ steps.diff.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: diff
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "${{ github.base_ref }}" >/dev/null 2>&1 || true
+          files="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" || true)"
+          echo "changed files:"
+          echo "${files:-<none>}"
+          if [ -n "$files" ] && echo "$files" | grep -vqE '(^docs/|\.md$|^LICENSE$)'; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "docs-only change: skipping platform builds"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ---------------------------------------------------------------------------
   # Windows x64: cross-compile the single-file ffmpeg.dll (mingw-w64 + nasm).
   # ---------------------------------------------------------------------------
   ffmpeg-windows:
     name: FFmpeg DLL (Windows x64)
+    needs: changes
+    if: needs.changes.outputs.build == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -50,14 +100,18 @@ jobs:
           name: ffmpeg-windows-x64
           path: dist/ffmpeg.dll
           if-no-files-found: error
+          # Intermediate artifact consumed by the windows-x64 job.
+          retention-days: 7
 
   # ---------------------------------------------------------------------------
   # Windows x64: launcher exe + CLI exe, both with ffmpeg.dll next to them.
   # ---------------------------------------------------------------------------
   windows-x64:
     name: Windows exe
-    needs: ffmpeg-windows
+    needs: [changes, ffmpeg-windows]
+    if: needs.changes.outputs.build == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -68,6 +122,8 @@ jobs:
           workspaces: |
             . -> target
             launcher -> target
+          # Only the main branch writes caches; PR runs restore them read-only.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - uses: actions/download-artifact@v4
         with:
@@ -110,13 +166,191 @@ jobs:
           name: kirilume-windows-x64
           path: dist/*
           if-no-files-found: error
+          # PR artifacts expire quickly; branch/tag artifacts keep longer.
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
+
+  # ---------------------------------------------------------------------------
+  # Linux x64: AppImage (plus a plain tarball for FUSE-less systems).
+  # ---------------------------------------------------------------------------
+  linux-x64:
+    name: Linux AppImage (x64)
+    needs: changes
+    if: needs.changes.outputs.build == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            launcher -> target
+          # Only the main branch writes caches; PR runs restore them read-only.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libxkbcommon-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            nasm
+
+      # Build once per FFmpeg version/scripts; later runs reuse the cache.
+      - name: Cache libffmpeg.so
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: dist/ffmpeg/libffmpeg.so
+          key: ffmpeg-linux-x64-v1-${{ hashFiles('scripts/ci/ffmpeg-common.sh', 'scripts/ci/build-ffmpeg-linux.sh') }}
+
+      - name: Build ffmpeg (x64 libffmpeg.so)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: bash scripts/ci/build-ffmpeg-linux.sh dist/ffmpeg/libffmpeg.so
+
+      - name: Build launcher (release)
+        run: cargo build --release -p kirilume-ui --manifest-path launcher/Cargo.toml
+
+      - name: Build CLI (release)
+        run: cargo build --release -p krkr-app
+
+      - name: Package AppImage
+        run: |
+          set -euo pipefail
+          appdir="$GITHUB_WORKSPACE/dist/AppDir"
+          rm -rf "$appdir"
+          mkdir -p "$appdir/usr/bin" \
+                   "$appdir/usr/share/icons/hicolor/512x512/apps" \
+                   "$appdir/usr/share/applications"
+          cp launcher/target/release/kirilume-launcher "$appdir/usr/bin/"
+          cp target/release/kirilume "$appdir/usr/bin/"
+          cp dist/ffmpeg/libffmpeg.so "$appdir/usr/bin/"
+          cp launcher/kirilume-ui/assets/icon.png "$appdir/kirilume.png"
+          cp launcher/kirilume-ui/assets/icon.png "$appdir/usr/share/icons/hicolor/512x512/apps/kirilume.png"
+          cat > "$appdir/kirilume.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Kirilume
+          Comment=Kirilume visual novel game launcher
+          Exec=kirilume-launcher
+          Icon=kirilume
+          Categories=Game;
+          Terminal=false
+          EOF
+          cp "$appdir/kirilume.desktop" "$appdir/usr/share/applications/kirilume.desktop"
+          cat > "$appdir/AppRun" <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/kirilume-launcher" "$@"
+          EOF
+          chmod +x "$appdir/AppRun"
+
+          tool="$RUNNER_TEMP/appimagetool-x86_64.AppImage"
+          curl -fsSL --retry 3 -o "$tool" \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage \
+            || curl -fsSL --retry 3 -o "$tool" \
+            https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x "$tool"
+          ARCH=x86_64 "$tool" --appimage-extract-and-run --no-appstream \
+            "$appdir" "$GITHUB_WORKSPACE/kirilume-linux-x64.AppImage"
+          ls -la kirilume-linux-x64.AppImage
+
+      - name: Package tarball (non-FUSE fallback)
+        run: |
+          set -euo pipefail
+          stage="$GITHUB_WORKSPACE/dist/linux"
+          rm -rf "$stage" && mkdir -p "$stage"
+          cp launcher/target/release/kirilume-launcher target/release/kirilume dist/ffmpeg/libffmpeg.so "$stage/"
+          tar -czf kirilume-linux-x64.tar.gz -C "$stage" .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kirilume-linux-x64
+          path: |
+            kirilume-linux-x64.AppImage
+            kirilume-linux-x64.tar.gz
+          if-no-files-found: error
+          # AppImage (squashfs) and .tar.gz are already compressed.
+          compression-level: 0
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
+
+  # ---------------------------------------------------------------------------
+  # macOS arm64: launcher + CLI + libffmpeg.dylib.
+  # ---------------------------------------------------------------------------
+  macos-arm64:
+    name: macOS (arm64)
+    needs: changes
+    if: needs.changes.outputs.build == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            launcher -> target
+          # Only the main branch writes caches; PR runs restore them read-only.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Build once per FFmpeg version/scripts; later runs reuse the cache.
+      - name: Cache libffmpeg.dylib
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: dist/ffmpeg/libffmpeg.dylib
+          key: ffmpeg-macos-arm64-v1-${{ hashFiles('scripts/ci/ffmpeg-common.sh', 'scripts/ci/build-ffmpeg-macos.sh') }}
+
+      - name: Build ffmpeg (arm64 libffmpeg.dylib)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: bash scripts/ci/build-ffmpeg-macos.sh dist/ffmpeg/libffmpeg.dylib
+
+      - name: Build launcher (release)
+        run: cargo build --release --target aarch64-apple-darwin -p kirilume-ui --manifest-path launcher/Cargo.toml
+
+      - name: Build CLI (release)
+        run: cargo build --release --target aarch64-apple-darwin -p krkr-app
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          stage=dist/macos
+          rm -rf "$stage" && mkdir -p "$stage"
+          cp launcher/target/aarch64-apple-darwin/release/kirilume-launcher "$stage/"
+          cp target/aarch64-apple-darwin/release/kirilume "$stage/"
+          cp dist/ffmpeg/libffmpeg.dylib "$stage/"
+          # Apple Silicon requires signed code; an ad-hoc signature is enough
+          # for binaries distributed outside the App Store.
+          codesign --force --sign - "$stage/kirilume-launcher" "$stage/kirilume" "$stage/libffmpeg.dylib"
+          tar -czf kirilume-macos-arm64.tar.gz -C "$stage" .
+          tar -tzvf kirilume-macos-arm64.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kirilume-macos-arm64
+          path: kirilume-macos-arm64.tar.gz
+          if-no-files-found: error
+          # .tar.gz is already compressed.
+          compression-level: 0
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
 
   # ---------------------------------------------------------------------------
   # Android arm64: single-file libffmpeg.so + launcher cdylib + release APK.
   # ---------------------------------------------------------------------------
   android-arm64:
     name: Android APK (arm64)
+    needs: changes
+    if: needs.changes.outputs.build == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -127,22 +361,45 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: launcher -> target
+          # Only the main branch writes caches; PR runs restore them read-only.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          # The action's default packages include the obsolete `tools` package,
-          # which modern sdkmanager no longer resolves.
-          packages: platform-tools
-
-      - name: Install SDK platform, build-tools and NDK
+      # GitHub's ubuntu runners ship the Android SDK preinstalled; only
+      # download missing components instead of fetching ~750 MB (NDK +
+      # cmdline-tools) on every run.
+      - name: Ensure Android SDK platform, build-tools and NDK
         run: |
-          sdkmanager "platforms;android-36" "build-tools;34.0.0" "platform-tools" "ndk;28.0.13004108"
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          sm="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          installed="$("$sm" --list_installed 2>/dev/null || true)"
+          want=()
+          for pkg in "platforms;android-36" "build-tools;34.0.0" "platform-tools"; do
+            grep -qF "$pkg" <<<"$installed" || want+=("$pkg")
+          done
+          if ! ls "$sdk"/ndk/* >/dev/null 2>&1; then
+            want+=("ndk;28.0.13004108")
+          fi
+          if [ "${#want[@]}" -gt 0 ]; then
+            echo "Installing: ${want[*]}"
+            (yes || true) | "$sm" "${want[@]}"
+          else
+            echo "All Android SDK components already installed"
+          fi
+          ls -d "$sdk"/ndk/* 2>/dev/null || true
+          {
+            echo "ANDROID_HOME=$sdk"
+            echo "ANDROID_SDK_ROOT=$sdk"
+          } >> "$GITHUB_ENV"
+          {
+            echo "$sdk/cmdline-tools/latest/bin"
+            echo "$sdk/platform-tools"
+          } >> "$GITHUB_PATH"
 
       # Build once per FFmpeg version/scripts; later runs (incl. PRs, via the
       # base branch cache) reuse the cached binary.
@@ -185,3 +442,41 @@ jobs:
           name: kirilume-android-arm64
           path: kirilume-android-arm64.apk
           if-no-files-found: error
+          # APK is already a zip archive.
+          compression-level: 0
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
+
+  # ---------------------------------------------------------------------------
+  # Merge gate: always reports, so branch protection can require this single
+  # check even for docs-only or draft PRs (where the build jobs are skipped).
+  # ---------------------------------------------------------------------------
+  ci:
+    name: CI
+    if: always()
+    needs: [changes, ffmpeg-windows, windows-x64, linux-x64, macos-arm64, android-arm64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Verify all jobs succeeded or were skipped
+        env:
+          RESULTS: >-
+            changes=${{ needs.changes.result }}
+            ffmpeg-windows=${{ needs.ffmpeg-windows.result }}
+            windows-x64=${{ needs.windows-x64.result }}
+            linux-x64=${{ needs.linux-x64.result }}
+            macos-arm64=${{ needs.macos-arm64.result }}
+            android-arm64=${{ needs.android-arm64.result }}
+        run: |
+          set -euo pipefail
+          echo "job results: $RESULTS"
+          failed=0
+          for kv in $RESULTS; do
+            case "${kv#*=}" in
+              success | skipped) ;;
+              *)
+                echo "::error::job ${kv%%=*} did not succeed (${kv#*=})"
+                failed=1
+                ;;
+            esac
+          done
+          exit "$failed"
