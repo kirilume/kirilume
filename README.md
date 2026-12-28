@@ -30,7 +30,7 @@
 | `emote` | E-mote 共享核心移植：PSB 读取、几何、物理、渲染数据 |
 | `krkr-core` | 引擎核心：`main/` 主循环与宿主状态、`filesystem/` XP3 与存储、`media/` 图片/字体/音频/视频、`classes/` 原生类、`render/` 软件合成/转场/GPU 呈现 |
 | `krkr-plugin` | Rust 原生内部插件（extrans、DrawDeviceD3D、KAGParserEx、E-mote 等，一个模块对应一个原版插件） |
-| `krkr-vfs` | 零依赖虚拟文件系统：`ReadAt` / `Vfs` 抽象、块缓存与整文件 LRU、wasm 下的 OPFS 后端 |
+| `krkr-vfs` | 虚拟文件系统：`ReadAt` / `Vfs` 抽象、块缓存与整文件 LRU、wasm 下的 OPFS 后端 |
 | `krkr-app` | 命令行入口 `kirilume`（`run` / `check` / `image` / `run-data`） |
 | `krkr-web` | wasm32 无头宿主：在 OPFS 上启动引擎（WebGPU 可用时走 wgpu 异步渲染与回读）并向 canvas 输出 RGBA 帧 |
 
