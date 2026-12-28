@@ -25,7 +25,14 @@ fn copy_ffmpeg_to_target() {
     };
     println!("cargo:rerun-if-changed={}", src.display());
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let Some(profile_dir) = out_dir.ancestors().nth(3) else {
+    // OUT_DIR lives under <target>/<profile>/build/...; newer cargo (1.101+)
+    // nests it deeper than the old build/<pkg>-<hash>/out layout, so locate
+    // the nearest "build" ancestor and take its parent instead of a fixed depth.
+    let Some(profile_dir) = out_dir
+        .ancestors()
+        .find(|p| p.file_name() == Some(std::ffi::OsStr::new("build")))
+        .and_then(|p| p.parent())
+    else {
         return;
     };
     let dst = profile_dir.join("ffmpeg.dll");
