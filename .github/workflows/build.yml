@@ -26,12 +26,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Build once per FFmpeg version/scripts; later runs (incl. PRs, via the
+      # base branch cache) reuse the cached binary.
+      - name: Cache ffmpeg.dll
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: dist/ffmpeg.dll
+          key: ffmpeg-windows-x64-v1-${{ hashFiles('scripts/ci/ffmpeg-common.sh', 'scripts/ci/build-ffmpeg-windows.sh') }}
+
       - name: Install MinGW cross toolchain and nasm
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 nasm make
 
       - name: Build ffmpeg.dll
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         run: bash scripts/ci/build-ffmpeg-windows.sh dist/ffmpeg.dll
 
       - uses: actions/upload-artifact@v4
@@ -133,7 +144,17 @@ jobs:
         run: |
           sdkmanager "platforms;android-36" "build-tools;34.0.0" "platform-tools" "ndk;28.0.13004108"
 
+      # Build once per FFmpeg version/scripts; later runs (incl. PRs, via the
+      # base branch cache) reuse the cached binary.
+      - name: Cache libffmpeg.so
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: launcher/vendor/ffmpeg/arm64-v8a/libffmpeg.so
+          key: ffmpeg-android-arm64-v1-${{ hashFiles('scripts/ci/ffmpeg-common.sh', 'scripts/ci/build-ffmpeg-android.sh') }}
+
       - name: Build ffmpeg (arm64 libffmpeg.so)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         run: bash scripts/ci/build-ffmpeg-android.sh launcher/vendor/ffmpeg/arm64-v8a/libffmpeg.so
 
       - name: Build launcher cdylib and sync jniLibs
