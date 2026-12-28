@@ -13,6 +13,7 @@
     <img src="https://img.shields.io/badge/Linux-x64%20AppImage-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux x64 AppImage" />
     <img src="https://img.shields.io/badge/macOS-arm64-000000?style=flat-square&logo=apple&logoColor=white" alt="macOS arm64" />
     <img src="https://img.shields.io/badge/Android-arm64%20APK-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android arm64 APK" />
+    <img src="https://img.shields.io/badge/Web-wasm%20%2B%20OPFS-654FF0?style=flat-square&logo=webassembly&logoColor=white" alt="Web (wasm + OPFS)" />
   </p>
 </div>
 
@@ -28,7 +29,9 @@
 | `emote` | E-mote 共享核心移植：PSB 读取、几何、物理、渲染数据（**零外部依赖**） |
 | `krkr-core` | 引擎核心：`main/` 主循环与宿主状态、`filesystem/` XP3 与存储、`media/` 图片/字体/音频/视频、`classes/` 原生类、`render/` 软件合成/转场/GPU 呈现 |
 | `krkr-plugin` | Rust 原生内部插件（extrans、DrawDeviceD3D、KAGParserEx、E-mote 等，一个模块对应一个原版插件） |
+| `krkr-vfs` | 零依赖虚拟文件系统：`ReadAt` / `Vfs` 抽象、块缓存与整文件 LRU、wasm 下的 OPFS 后端 |
 | `krkr-app` | 命令行入口 `kirilume`（`run` / `check` / `image` / `run-data`） |
+| `krkr-web` | wasm32 无头宿主：在 OPFS 上启动引擎（WebGPU 可用时走 wgpu 异步渲染与回读）并向 canvas 输出 RGBA 帧 |
 
 设计约定：`tjs2` 是自包含的脚本运行时，**刻意保持零外部依赖**；解码库、平台库等只属于其他 crate。
 
@@ -67,6 +70,11 @@ cargo run --bin kirilume -- run-data path/to/game_dir_or_data.xp3
 
 > 无参数启动或把游戏目录 / `.xp3` 拖到 exe 上也可直接运行；`-offscreen` / `-silent` 可静默运行。
 
+## 🌐 Web（wasm）
+
+引擎与启动器均可编译为 `wasm32-unknown-unknown` 在浏览器运行：文件系统由 **OPFS** 承载（Worker 内同步句柄），
+引擎以无头方式启动并输出 RGBA 帧，启动器用 eframe WebGL 呈现界面。构建与本地运行方式见 [docs/web.md](docs/web.md)。
+
 ## 📚 文档
 
 | 文档 | 内容 |
@@ -77,6 +85,7 @@ cargo run --bin kirilume -- run-data path/to/game_dir_or_data.xp3
 | [docs/rendering.md](docs/rendering.md) | 图层合成、转场、GPU 呈现、DrawDevice、E-mote、图片/字体/音频/视频 |
 | [docs/filesystem.md](docs/filesystem.md) | XP3 归档、存储解析顺序、虚拟介质、过滤钩子、XP3 示例工具 |
 | [docs/cli-and-env.md](docs/cli-and-env.md) | CLI 子命令、构建与测试、环境变量与调试开关 |
+| [docs/web.md](docs/web.md) | Web / wasm：OPFS 文件系统后端、无头引擎宿主、启动器 wasm 与本地运行 |
 
 ## 🤝 贡献
 

@@ -1979,7 +1979,7 @@ pub fn poll_audio(vm: &mut Vm, now: i64) -> Result<(), TjsThrow> {
         Some(h) => {
             let mut hb = h.borrow_mut();
             let dt = hb.audio_last_poll.elapsed().as_secs_f64();
-            hb.audio_last_poll = std::time::Instant::now();
+            hb.audio_last_poll = crate::util::Instant::now();
             hb.audio.advance_silent(dt);
             hb.sound_buffers.clone()
         }

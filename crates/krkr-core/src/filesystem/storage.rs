@@ -7,12 +7,13 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tjs2::Value;
 
 use crate::filesystem::archive::{ArchiveBackend, ArchiveFormat, Xp3Archive};
+use crate::filesystem::vfs::{file_cache_bytes_from_env, CachedVfs, NativeVfs, Vfs};
 use crate::filesystem::xp3filter::{
     normalize_in_archive_name, Xp3ExtractionFilterInfo, Xp3FilterHook,
 };
@@ -91,6 +92,8 @@ pub struct StorageManager {
     audio_decoders: Vec<std::sync::Arc<dyn crate::media::audio::AudioDecoder>>,
     text_encoding: String,
     text_encoding_explicit: bool,
+    /// Host filesystem backend (native `std::fs` by default).
+    vfs: Arc<dyn Vfs>,
 }
 
 fn to_slash(s: &str) -> String {
@@ -99,7 +102,14 @@ fn to_slash(s: &str) -> String {
 
 impl StorageManager {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let (base, file_archive) = if path.is_file() {
+        let native: Arc<dyn Vfs> = Arc::new(NativeVfs::new());
+        let vfs: Arc<dyn Vfs> = Arc::new(CachedVfs::new(native, file_cache_bytes_from_env()));
+        Self::open_with(path, vfs)
+    }
+
+    /// Open a project through a custom [`Vfs`] backend (tests, web/wasm).
+    pub fn open_with(path: &Path, vfs: Arc<dyn Vfs>) -> Result<Self, String> {
+        let (base, file_archive) = if vfs.is_file(path) {
             (
                 path.parent().unwrap_or(Path::new(".")).to_path_buf(),
                 Some(path.to_path_buf()),
@@ -107,7 +117,8 @@ impl StorageManager {
         } else {
             (path.to_path_buf(), None)
         };
-        let base = fs::canonicalize(&base)
+        let base = vfs
+            .canonicalize(&base)
             .map_err(|e| format!("cannot open data directory {}: {}", base.display(), e))?;
         let mut base_str = to_slash(&base.to_string_lossy());
         if !base_str.ends_with('/') {
@@ -138,6 +149,7 @@ impl StorageManager {
             audio_decoders: Vec::new(),
             text_encoding: "Shift_JIS".to_string(),
             text_encoding_explicit: false,
+            vfs,
         };
         if let Some(f) = file_archive {
             let name = f
@@ -148,7 +160,7 @@ impl StorageManager {
         } else {
             // Automatically mount data.xp3 if present (like the original engine).
             let data_xp3 = sm.base_dir.join("data.xp3");
-            if data_xp3.is_file() {
+            if sm.vfs.is_file(&data_xp3) {
                 let _ = sm.mount_archive_file("data.xp3", "", &data_xp3);
             }
         }
@@ -263,13 +275,20 @@ impl StorageManager {
         prefix: &str,
         path: &Path,
     ) -> Result<usize, String> {
-        let archive = match Xp3Archive::open_file(path) {
+        let archive = match self
+            .vfs
+            .open_read(path)
+            .map_err(|e| format!("cannot open archive {}: {}", path.display(), e))
+            .and_then(|source| Xp3Archive::open_source(source))
+        {
             Ok(a) => MountedArchive::Xp3(a),
             Err(_) => {
                 if self.archive_formats.is_empty() {
                     return Err("not an XP3 archive".to_string());
                 }
-                let data = fs::read(path)
+                let data = self
+                    .vfs
+                    .read(path)
                     .map_err(|e| format!("cannot open archive {}: {}", path.display(), e))?;
                 let mut opened: Option<Box<dyn ArchiveBackend>> = None;
                 for fmt in &self.archive_formats {
@@ -316,12 +335,18 @@ impl StorageManager {
         let exists = if dir.is_empty() {
             true
         } else {
-            self.base_dir.join(dir).is_dir()
+            self.vfs.is_dir(&self.base_dir.join(dir))
         };
         self.local_dir_cache
             .borrow_mut()
             .insert(prefix.to_string(), exists);
         exists
+    }
+
+    /// Host filesystem backend handle (`NativeVfs` wrapped in `CachedVfs` by
+    /// default; OPFS on the web build).
+    pub fn vfs(&self) -> Arc<dyn Vfs> {
+        self.vfs.clone()
     }
 
     /// Drop cached storage lookups (called after filesystem modifications).
@@ -392,7 +417,7 @@ impl StorageManager {
             return None;
         }
         let p = self.base_dir.join(rel);
-        if p.is_file() {
+        if self.vfs.is_file(&p) {
             Some(p)
         } else {
             None
@@ -462,7 +487,7 @@ impl StorageManager {
         let is_lzfs = Self::strip_lzfs(name).is_some();
         let found = self.resolve(name)?;
         let raw = match &found.location {
-            Location::Local(p) => fs::read(p).ok()?,
+            Location::Local(p) => self.vfs.read(p).ok()?,
             Location::Archive { mount, name } => self.read_archive(*mount, name)?,
             Location::Psb { .. } => return None,
         };
@@ -635,7 +660,7 @@ impl StorageManager {
         let is_lzfs = Self::strip_lzfs(name).is_some();
         let found = self.resolve(name)?;
         let raw = match &found.location {
-            Location::Local(p) => fs::read(p).ok()?,
+            Location::Local(p) => self.vfs.read(p).ok()?,
             Location::Archive { mount, name } => self.read_archive(*mount, name)?,
             Location::Psb { file, key } => return self.psb_lookup(file)?.resource(key),
         };
@@ -740,7 +765,7 @@ impl StorageManager {
     pub fn delete_local(&self, name: &str) -> bool {
         self.resolve_misses.borrow_mut().clear();
         match self.local_accessible_path(name) {
-            Some(p) => fs::remove_file(p).is_ok(),
+            Some(p) => self.vfs.remove_file(&p).is_ok(),
             None => false,
         }
     }
@@ -753,10 +778,10 @@ impl StorageManager {
         let rel = self.strip_base(to);
         let dest = self.base_dir.join(rel);
         if let Some(parent) = dest.parent() {
-            let _ = fs::create_dir_all(parent);
+            let _ = self.vfs.create_dir_all(parent);
         }
-        if fs::copy(&src, &dest).is_ok() {
-            let _ = fs::remove_file(&src);
+        if self.vfs.copy(&src, &dest).is_ok() {
+            let _ = self.vfs.remove_file(&src);
             true
         } else {
             false
@@ -773,11 +798,14 @@ impl StorageManager {
         }
         let p = self.base_dir.join(rel);
         if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent)
+            self.vfs
+                .create_dir_all(parent)
                 .map_err(|e| format!("cannot create directory {}: {}", parent.display(), e))?;
         }
         self.resolve_misses.borrow_mut().clear();
-        fs::write(&p, data).map_err(|e| format!("cannot write {}: {}", p.display(), e))
+        self.vfs
+            .write(&p, data)
+            .map_err(|e| format!("cannot write {}: {}", p.display(), e))
     }
 
     /// Write a text storage file using the original `tTVPTextWriteStream`
@@ -795,7 +823,7 @@ impl StorageManager {
                 return Err("empty storage name".to_string());
             }
             let p = self.base_dir.join(rel);
-            let mut buf = fs::read(&p).unwrap_or_default();
+            let mut buf = self.vfs.read(&p).unwrap_or_default();
             if buf.len() < ofs {
                 buf.resize(ofs, 0);
             }
@@ -828,8 +856,10 @@ impl StorageManager {
                 return Err("empty storage name".to_string());
             }
             let p = self.base_dir.join(rel);
-            let mut buf =
-                fs::read(&p).map_err(|_| format!("Cannot open storage {}", name))?;
+            let mut buf = self
+                .vfs
+                .read(&p)
+                .map_err(|_| format!("Cannot open storage {}", name))?;
             if buf.len() < ofs {
                 buf.resize(ofs, 0);
             }
@@ -1258,6 +1288,7 @@ fn decode_image_bytes_fallback(bytes: &[u8]) -> Result<crate::media::image::Imag
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn temp_game_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1312,4 +1343,43 @@ mod tests {
         assert_eq!(entries, vec!["savedata".to_string()]);
         let _ = fs::remove_dir_all(&dir);
     }
+    use crate::filesystem::vfs::MemoryVfs;
+
+    #[test]
+    fn memory_vfs_storage_roundtrip() {
+        let vfs = Arc::new(MemoryVfs::new());
+        let sm = StorageManager::open_with(Path::new("/mem"), vfs).unwrap();
+        assert!(sm.read("savedata/a.bin").is_none());
+        sm.write("savedata/a.bin", b"hello").unwrap();
+        assert!(sm.exists("savedata/a.bin"));
+        assert_eq!(sm.read("savedata/a.bin").unwrap(), b"hello");
+        assert_eq!(sm.read_text("savedata/a.bin").unwrap(), "hello");
+        assert!(sm.move_local("savedata/a.bin", "savedata/b.bin"));
+        assert!(!sm.exists("savedata/a.bin"));
+        assert_eq!(sm.read("savedata/b.bin").unwrap(), b"hello");
+        assert!(sm.delete_local("savedata/b.bin"));
+        assert!(sm.read("savedata/b.bin").is_none());
+    }
+
+    #[test]
+    fn cached_vfs_savedata_roundtrip_via_storage_manager() {
+        let cached: Arc<dyn Vfs> = Arc::new(CachedVfs::new(Arc::new(MemoryVfs::new()), 64 * 1024));
+        let sm = StorageManager::open_with(Path::new("/game"), cached).unwrap();
+        // Initial save, read back (populates the file cache).
+        sm.write("savedata/datasc.ksd", b"save1").unwrap();
+        assert_eq!(sm.read("savedata/datasc.ksd").unwrap(), b"save1");
+        // Overwriting the save must be visible immediately.
+        sm.write("savedata/datasc.ksd", b"save2").unwrap();
+        assert_eq!(sm.read("savedata/datasc.ksd").unwrap(), b"save2");
+        // Atomic save flow: write a temp file, then rename via move_local.
+        sm.write("savedata/tmp.ksd", b"save3").unwrap();
+        assert_eq!(sm.read("savedata/tmp.ksd").unwrap(), b"save3");
+        assert!(sm.move_local("savedata/tmp.ksd", "savedata/slot1.ksd"));
+        assert_eq!(sm.read("savedata/slot1.ksd").unwrap(), b"save3");
+        assert!(!sm.exists("savedata/tmp.ksd"));
+        // Deleting a slot clears both storage and cache.
+        assert!(sm.delete_local("savedata/slot1.ksd"));
+        assert!(!sm.exists("savedata/slot1.ksd"));
+    }
+
 }

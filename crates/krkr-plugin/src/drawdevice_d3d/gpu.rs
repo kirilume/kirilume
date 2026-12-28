@@ -819,7 +819,7 @@ impl<'a> EmoteRenderHost for GpuEmoteHost<'a> {
     }
 
     fn log(&mut self, message: &str) {
-        eprintln!("[d3d-emote-gpu] {}", message);
+        krkr_core::util::log_line(&format!("[d3d-emote-gpu] {}", message));
     }
 }
 
@@ -1619,6 +1619,7 @@ pub(super) fn d3d_gpu_render(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn d3d_gpu_capture(
     vm: &mut Vm,
     win: ObjId,
@@ -1640,7 +1641,46 @@ pub(super) fn d3d_gpu_capture(
     Some((ow, oh, px))
 }
 
+/// wasm: WebGPU capture (the browser readback is awaited, not blocking).
+#[cfg(target_arch = "wasm32")]
+pub(super) async fn d3d_gpu_capture_async(
+    vm: &mut Vm,
+    win: ObjId,
+    dev: ObjId,
+    host: &std::sync::Arc<WgpuHost>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if !gpu_enabled() {
+        return None;
+    }
+    let (ow, oh) = device_size(vm, dev)?;
+    let gpu_rc = gpu_state_for(vm, dev)?;
+    let frame = {
+        let mut gpu = gpu_rc.borrow_mut();
+        compose_gpu_to(vm, win, dev, host, &mut gpu, TargetKey::Out, ow, oh, true, true).ok()?;
+        gpu.frame.as_ref()?.clone()
+    };
+    let mut px = host.read_frame_async(&frame).await?;
+    for p in px.chunks_exact_mut(4) {
+        p[3] = 255;
+    }
+    Some((ow, oh, px))
+}
+
 /// GPU render for `D3DDeviceD3D.capture(layer, index >= 5000000)`.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn d3d_gpu_capture_pixels(
+    _vm: &mut Vm,
+    _win: ObjId,
+    _dev: ObjId,
+    _include_system_layer: bool,
+) -> Option<(u32, u32, Vec<u8>)> {
+    // Sync script hook: the browser readback cannot block; the caller falls
+    // back to the software compose path on wasm.
+    None
+}
+
+/// GPU render for `D3DDeviceD3D.capture(layer, index >= 5000000)`.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn d3d_gpu_capture_pixels(
     vm: &mut Vm,
     win: ObjId,

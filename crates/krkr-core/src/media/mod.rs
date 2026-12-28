@@ -3,6 +3,7 @@
 
 pub mod audio;
 pub mod audio_engine;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod ffmpeg_backend;
 pub mod font;
 pub mod image;

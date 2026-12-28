@@ -255,6 +255,7 @@ pub trait WindowDrawDeviceOps: Sync {
     }
     /// Default GPU frame path: renders `gpu_views` through the generic wgpu
     /// layer renderer. Devices with a fully custom GPU pipeline override this.
+    #[cfg(not(target_arch = "wasm32"))]
     fn gpu_render(
         &self,
         vm: &mut Vm,
@@ -270,7 +271,30 @@ pub trait WindowDrawDeviceOps: Sync {
         crate::render::wgpu_layers::render_window_views(vm, win, host, ow, oh, &views, clear, true)
             .is_some()
     }
+    /// wasm: async GPU capture. WebGPU readback (`map_async`) resolves via
+    /// the browser event loop, so the web host awaits it instead of blocking.
+    #[cfg(target_arch = "wasm32")]
+    fn gpu_capture_async<'a>(
+        &'a self,
+        vm: &'a mut Vm,
+        win: ObjId,
+        dev: ObjId,
+        host: &'a std::sync::Arc<crate::render::wgpu_ctx::WgpuHost>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<(u32, u32, Vec<u8>)>> + 'a>,
+    > {
+        Box::pin(async move {
+            let (ow, oh) = crate::classes::layer_core::window_canvas_size(vm, win);
+            let views = self.gpu_views(vm, win, dev, ow, oh)?;
+            let clear = self.gpu_clear_color(vm, win, dev);
+            crate::render::wgpu_layers::capture_window_views_async(
+                vm, win, host, ow, oh, &views, clear,
+            )
+            .await
+        })
+    }
     /// Default GPU capture path based on `gpu_views`.
+    #[cfg(not(target_arch = "wasm32"))]
     fn gpu_capture(
         &self,
         vm: &mut Vm,
@@ -844,16 +868,16 @@ fn window_show_modal(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value,
             crate::main::input::poll_os_modal_input(vm);
             let now = host.borrow().tick_ms();
             if let Err(e) = crate::classes::timer::poll_events(vm, now) {
-                crate::main::app::handle_script_error(vm, &host, e);
+                crate::main::boot::handle_script_error(vm, &host, e);
             }
             if let Err(e) = crate::classes::layer_core::poll_transitions(vm, now) {
-                crate::main::app::handle_script_error(vm, &host, e);
+                crate::main::boot::handle_script_error(vm, &host, e);
             }
             if let Err(e) = crate::classes::audio::poll_audio(vm, now) {
-                crate::main::app::handle_script_error(vm, &host, e);
+                crate::main::boot::handle_script_error(vm, &host, e);
             }
             if let Err(e) = crate::classes::video::poll_video(vm, now) {
-                crate::main::app::handle_script_error(vm, &host, e);
+                crate::main::boot::handle_script_error(vm, &host, e);
             }
             let need = host.borrow().need_render;
             if need {
@@ -887,7 +911,7 @@ fn window_show_modal(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value,
             if !alive {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(8));
+            crate::util::sleep_ms(8);
         }
         crate::main::input::end_modal_os_input(vm);
     }

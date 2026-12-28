@@ -161,6 +161,7 @@ impl MovieRegistry {
     pub fn with_defaults() -> Self {
         let mut reg = MovieRegistry::new();
         reg.add(Arc::new(crate::media::rust_backend::RustMovieBackend));
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(ff) = crate::media::ffmpeg_backend::FFmpegMovieBackend::load() {
             reg.add(Arc::new(ff));
         }

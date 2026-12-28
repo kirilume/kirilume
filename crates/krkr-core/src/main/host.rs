@@ -8,7 +8,7 @@ use std::cell::{Ref, RefCell, RefMut};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use crate::util::Instant;
 
 use tjs2::{ObjId, Value, Vm};
 

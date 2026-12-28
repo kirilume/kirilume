@@ -1,4 +1,5 @@
 //! Software audio mixer backed by cpal's default output stream.
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 //!
 //! WaveSoundBuffer / CDDASoundBuffer / etc. register voices here; the output
 //! callback mixes all active voices into the device sample format with linear
@@ -147,6 +148,7 @@ pub struct MixState {
 
 pub struct AudioEngine {
     state: Arc<Mutex<MixState>>,
+    #[cfg(not(target_arch = "wasm32"))]
     _stream: Option<cpal::Stream>,
     pub active: bool,
     pub device_rate: u32,
@@ -155,25 +157,33 @@ pub struct AudioEngine {
 
 impl AudioEngine {
     pub fn new() -> Self {
-        let state = Arc::new(Mutex::new(MixState {
-            voices: HashMap::new(),
-            next_id: 1,
-            global_volume: 1.0,
-        }));
-        let mut engine = AudioEngine {
-            state: state.clone(),
-            _stream: None,
-            active: false,
-            device_rate: 44100,
-            device_channels: 2,
-        };
-        if let Some((stream, rate, channels)) = build_output(state) {
-            engine._stream = Some(stream);
-            engine.active = true;
-            engine.device_rate = rate;
-            engine.device_channels = channels;
+        #[cfg(target_arch = "wasm32")]
+        {
+            // No WebAudio output yet: voices still advance via poll_audio.
+            Self::new_silent()
         }
-        engine
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let state = Arc::new(Mutex::new(MixState {
+                voices: HashMap::new(),
+                next_id: 1,
+                global_volume: 1.0,
+            }));
+            let mut engine = AudioEngine {
+                state: state.clone(),
+                _stream: None,
+                active: false,
+                device_rate: 44100,
+                device_channels: 2,
+            };
+            if let Some((stream, rate, channels)) = build_output(state) {
+                engine._stream = Some(stream);
+                engine.active = true;
+                engine.device_rate = rate;
+                engine.device_channels = channels;
+            }
+            engine
+        }
     }
 
     /// Silent/offscreen mode: no output stream is opened; voice positions and
@@ -186,6 +196,7 @@ impl AudioEngine {
         }));
         AudioEngine {
             state,
+            #[cfg(not(target_arch = "wasm32"))]
             _stream: None,
             active: false,
             device_rate: 44100,
@@ -238,6 +249,7 @@ impl AudioEngine {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn build_output(
     state: Arc<Mutex<MixState>>,
 ) -> Option<(cpal::Stream, u32, usize)> {

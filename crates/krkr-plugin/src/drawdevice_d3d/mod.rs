@@ -1064,6 +1064,7 @@ impl WindowDrawDeviceOps for D3DBackend {
     fn input_root(&self, vm: &Vm, win: ObjId, dev: ObjId) -> Option<ObjId> {
         d3d_input_root(vm, win, dev)
     }
+    #[cfg(not(target_arch = "wasm32"))]
     fn gpu_render(
         &self,
         vm: &mut Vm,
@@ -1073,6 +1074,7 @@ impl WindowDrawDeviceOps for D3DBackend {
     ) -> bool {
         gpu::d3d_gpu_render(vm, win, dev, host)
     }
+    #[cfg(not(target_arch = "wasm32"))]
     fn gpu_capture(
         &self,
         vm: &mut Vm,
@@ -1081,6 +1083,18 @@ impl WindowDrawDeviceOps for D3DBackend {
         host: &std::sync::Arc<krkr_core::render::wgpu_ctx::WgpuHost>,
     ) -> Option<(u32, u32, Vec<u8>)> {
         gpu::d3d_gpu_capture(vm, win, dev, host)
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn gpu_capture_async<'a>(
+        &'a self,
+        vm: &'a mut Vm,
+        win: ObjId,
+        dev: ObjId,
+        host: &'a std::sync::Arc<krkr_core::render::wgpu_ctx::WgpuHost>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<(u32, u32, Vec<u8>)>> + 'a>,
+    > {
+        Box::pin(gpu::d3d_gpu_capture_async(vm, win, dev, host))
     }
 }
 

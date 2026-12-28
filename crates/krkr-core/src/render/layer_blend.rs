@@ -117,6 +117,7 @@ fn tables() -> &'static Tables {
 }
 
 /// Pointer to the combined 16-bit blend table for the SIMD kernels.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn blend_table_ptr() -> *const u16 {
     tables().blend.as_ptr()
 }

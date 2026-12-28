@@ -15,7 +15,7 @@
 //! cannot trigger a click by accident. Positions are in screen logical
 //! points; the caller maps them onto the letterboxed game canvas.
 
-use std::time::{Duration, Instant};
+use crate::time::{Duration, Instant};
 
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, TouchPhase, Vec2};
 

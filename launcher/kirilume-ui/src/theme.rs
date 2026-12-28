@@ -29,6 +29,23 @@ pub fn accent_for(seed: i64) -> Color32 {
 
 /// Load a system CJK font as the fallback so Chinese text renders correctly.
 pub fn install_fonts(ctx: &egui::Context) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // Browser build: no system fonts; bundle the engine CJK fallback.
+        let bytes = include_bytes!("../../../crates/krkr-core/resources/DroidSansFallback.ttf").to_vec();
+        let mut fonts = FontDefinitions::default();
+        let data = FontData {
+            index: 0,
+            ..FontData::from_owned(bytes)
+        };
+        fonts.font_data.insert("cjk".to_string(), Arc::new(data));
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().push("cjk".to_string());
+        }
+        ctx.set_fonts(fonts);
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     const CANDIDATES: &[(&str, u32)] = &[
         ("C:/Windows/Fonts/msyh.ttc", 0),
         ("C:/Windows/Fonts/msyh.ttf", 0),
@@ -45,6 +62,7 @@ pub fn install_fonts(ctx: &egui::Context) {
         ("/System/Library/Fonts/PingFang.ttc", 0),
         ("/System/Library/Fonts/STHeiti Light.ttc", 0),
     ];
+    #[cfg(not(target_arch = "wasm32"))]
     for (path, index) in CANDIDATES {
         let Ok(bytes) = std::fs::read(path) else {
             continue;

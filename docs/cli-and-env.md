@@ -45,6 +45,8 @@ cargo test --workspace
 |---|---|
 | `KRKR_RS_OFFSCREEN` | 隐藏窗口运行（不创建可见窗口/不呈现）；`0/false/no` 为关 |
 | `KRKR_RS_SILENT` | 静音（不初始化音频输出）；`0/false/no` 为关 |
+| `KRKR_FS_CACHE_MB` | 每个挂载 XP3 归档的读缓存大小（MiB，默认 16；`0` 关闭）；块级 LRU，放在 `filesystem::vfs::CachedReadAt` |
+| `KRKR_FS_FILE_CACHE_MB` | 散包文件 / 存档（`savedata/*.ksd`）整文件 LRU 缓存大小（MiB，默认 8；`0` 关闭）；写/复制/删除自动失效，`filesystem::vfs::CachedVfs` |
 | `KRKR_RS_AUTOTEST` | 自动化测试模式：`OFFSCREEN`/`SILENT` 的默认值变为开；`AutoTest.atOffscreen()` 返回真；`=1` 时启动即链接 `autotest.dll` |
 | `KRKR_RS_AT_HARNESS=<path.tjs>` | 启动完成（startup.tjs 之后、进入主循环前）执行 harness 脚本；同样视为 AutoTest |
 | `KRKR_RS_AUTO_EXIT_MS=<ms>` | 主循环到达指定毫秒后自动退出（配合截图/回归） |

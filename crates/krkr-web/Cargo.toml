@@ -1,0 +1,18 @@
+[package]
+name = "krkr-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "wasm32 cdylib host: boots the Kirikiri engine headless on OPFS and streams RGBA frames to the browser."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+krkr-core = { path = "../krkr-core" }
+krkr-plugin = { path = "../krkr-plugin" }
+krkr-vfs = { path = "../krkr-vfs" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "=0.2.131"
+wasm-bindgen-futures = "=0.4.81"

@@ -640,6 +640,8 @@ version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fe6d2e5af09e8c8ad56c969f2157a3d4238cebc7c55f0a517728c38f7b200f81"
 dependencies = [
+ "serde",
+ "termcolor",
  "unicode-width",
 ]
 
@@ -969,6 +971,7 @@ dependencies = [
  "egui-winit",
  "egui_glow",
  "egui_system_font_provider",
+ "glow 0.17.0",
  "glutin",
  "glutin-winit",
  "image",
@@ -2016,6 +2019,10 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.24",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
 ]
 
 [[package]]
@@ -2029,6 +2036,7 @@ dependencies = [
  "flate2",
  "image",
  "jpeg-decoder",
+ "krkr-vfs",
  "libloading",
  "opus-pure",
  "png 0.17.16",
@@ -2057,6 +2065,13 @@ dependencies = [
  "ttf-parser",
  "wgpu 27.0.1",
  "zip",
+]
+
+[[package]]
+name = "krkr-vfs"
+version = "0.1.0"
+dependencies = [
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -4443,13 +4458,18 @@ dependencies = [
  "cfg_aliases",
  "document-features",
  "hashbrown 0.16.1",
+ "js-sys",
  "log",
+ "naga 27.0.3",
  "parking_lot",
  "portable-atomic",
  "profiling",
  "raw-window-handle",
  "smallvec",
  "static_assertions",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "wgpu-core 27.0.3",
  "wgpu-hal 27.0.4",
  "wgpu-types 27.0.1",

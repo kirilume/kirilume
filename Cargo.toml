@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/tjs2",
     "crates/emote",
+    "crates/krkr-vfs",
+    "crates/krkr-web",
     "crates/krkr-core",
     "crates/krkr-plugin",
     "crates/krkr-app",

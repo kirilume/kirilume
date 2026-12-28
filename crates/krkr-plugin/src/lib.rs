@@ -11,6 +11,8 @@
 //!
 //! The XP3 filter (`xp3filter.tjs`) is built into `krkr-core::filesystem`.
 
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
 pub mod addfont;
 pub mod alphamovie;
 pub mod autotest;

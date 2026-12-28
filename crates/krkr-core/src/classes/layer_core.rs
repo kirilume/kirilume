@@ -1995,7 +1995,7 @@ pub fn render_presented_frame(vm: &mut Vm, win_w: u32, win_h: u32) -> (u32, u32,
     let win_h = win_h.max(1);
     let (sw, sh, src) = render_active_window_frame(vm);
     let mut buf = vec![0u32; (win_w as usize) * (win_h as usize)];
-    crate::main::app::present_scale(&mut buf, win_w, win_h, &src, sw, sh);
+    crate::render::present_scale(&mut buf, win_w, win_h, &src, sw, sh);
     let mut out = vec![0u8; (win_w as usize) * (win_h as usize) * 4];
     for (i, px) in buf.iter().enumerate() {
         let o = i * 4;
@@ -2009,6 +2009,14 @@ pub fn render_presented_frame(vm: &mut Vm, win_w: u32, win_h: u32) -> (u32, u32,
 
 /// Try the active window's plugin GPU render path (wgpu). The hook renders
 /// and presents the complete frame; returns false when unsupported.
+#[cfg(target_arch = "wasm32")]
+pub fn try_render_gpu_frame(_vm: &mut Vm) -> bool {
+    false
+}
+
+/// Try the active window's plugin GPU render path (wgpu). The hook renders
+/// and presents the complete frame; returns false when unsupported.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn try_render_gpu_frame(vm: &mut Vm) -> bool {
     let Some(win) = active_window_id(vm) else {
         return false;
@@ -2035,6 +2043,63 @@ pub fn try_render_gpu_frame(vm: &mut Vm) -> bool {
 }
 
 /// Try the active window's plugin GPU capture path (offscreen readback).
+#[cfg(target_arch = "wasm32")]
+pub fn try_capture_gpu_frame(_vm: &mut Vm) -> Option<(u32, u32, Vec<u8>)> {
+    None
+}
+
+/// wasm: async GPU capture (WebGPU readback is awaited by the web host).
+#[cfg(target_arch = "wasm32")]
+pub async fn try_capture_gpu_frame_async(vm: &mut Vm) -> Option<(u32, u32, Vec<u8>)> {
+    let win = active_window_id(vm)?;
+    let dev = vm
+        .native_state::<WindowState>(win)
+        .ok()
+        .and_then(|s| s.draw_device);
+    if let Some(dev) = dev {
+        if let Some(ops) = crate::classes::window::window_draw_device_ops(vm, dev) {
+            let host = crate::render::wgpu_ctx::current()?;
+            layers_before_completion(vm, win);
+            return ops.gpu_capture_async(vm, win, dev, &host).await;
+        }
+    }
+    let host = crate::render::wgpu_ctx::current()?;
+    layers_before_completion(vm, win);
+    crate::render::wgpu_layers::capture_window_frame_async(vm, win, &host).await
+}
+
+/// wasm: render the active window at native size (async GPU capture first).
+#[cfg(target_arch = "wasm32")]
+pub async fn render_active_window_frame_async(vm: &mut Vm) -> (u32, u32, Vec<u8>) {
+    if let Some(f) = try_capture_gpu_frame_async(vm).await {
+        return f;
+    }
+    render_active_window_frame(vm)
+}
+
+/// wasm: render the active window letterboxed into the host viewport, using
+/// the async GPU capture path when a WebGPU host is active.
+#[cfg(target_arch = "wasm32")]
+pub async fn render_viewport_frame_async(vm: &mut Vm) -> (u32, u32, Vec<u8>) {
+    let (vw, vh) = viewport_size(vm);
+    let win_w = vw.max(1);
+    let win_h = vh.max(1);
+    let (sw, sh, src) = render_active_window_frame_async(vm).await;
+    let mut buf = vec![0u32; (win_w as usize) * (win_h as usize)];
+    crate::render::present_scale(&mut buf, win_w, win_h, &src, sw, sh);
+    let mut out = vec![0u8; (win_w as usize) * (win_h as usize) * 4];
+    for (i, px) in buf.iter().enumerate() {
+        let o = i * 4;
+        out[o] = ((px >> 16) & 0xff) as u8;
+        out[o + 1] = ((px >> 8) & 0xff) as u8;
+        out[o + 2] = (px & 0xff) as u8;
+        out[o + 3] = 255;
+    }
+    (win_w, win_h, out)
+}
+
+/// Try the active window's plugin GPU capture path (offscreen readback).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn try_capture_gpu_frame(vm: &mut Vm) -> Option<(u32, u32, Vec<u8>)> {
     let win = active_window_id(vm)?;
     let dev = vm

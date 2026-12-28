@@ -447,13 +447,76 @@ jobs:
           retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
 
   # ---------------------------------------------------------------------------
+  # Web wasm: engine web host (OPFS + WebGPU) + launcher (eframe glow).
+  # ---------------------------------------------------------------------------
+  web-wasm:
+    name: Web wasm
+    needs: changes
+    if: needs.changes.outputs.build == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            launcher -> target
+          # Only the main branch writes caches; PR runs restore them read-only.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install wasm-bindgen CLI (matching launcher lockfile)
+        run: |
+          set -euo pipefail
+          version="$(awk '/^name = "wasm-bindgen"$/{f=1;next} f&&/^version/{gsub(/"/,"",$3);print $3;exit}' launcher/Cargo.lock)"
+          echo "wasm-bindgen $version"
+          curl -fsSL --retry 3 -o /tmp/wb.tar.gz \
+            "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${version}/wasm-bindgen-${version}-x86_64-unknown-linux-musl.tar.gz"
+          tar -xzf /tmp/wb.tar.gz -C /tmp
+          echo "/tmp/wasm-bindgen-${version}-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
+
+      - name: Build engine web host (wasm32) + wasm-bindgen glue
+        run: |
+          set -euo pipefail
+          cargo build --release --target wasm32-unknown-unknown -p krkr-web
+          mkdir -p dist/web/engine/pkg
+          wasm-bindgen --target web --no-typescript --out-name krkr_web \
+            --out-dir dist/web/engine/pkg \
+            target/wasm32-unknown-unknown/release/krkr_web.wasm
+          cp crates/krkr-web/web/index.html crates/krkr-web/web/game-worker.js crates/krkr-web/web/serve.mjs dist/web/engine/
+          ls -la dist/web/engine dist/web/engine/pkg
+
+      - name: Build launcher wasm + wasm-bindgen glue
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path launcher/Cargo.toml -p kirilume-ui --lib --release --target wasm32-unknown-unknown
+          mkdir -p dist/web/launcher/pkg
+          wasm-bindgen --target web --no-typescript --out-name kirilume_ui \
+            --out-dir dist/web/launcher/pkg \
+            launcher/target/wasm32-unknown-unknown/release/kirilume_ui.wasm
+          cp launcher/kirilume-ui/web/index.html launcher/kirilume-ui/web/serve.mjs dist/web/launcher/
+          ls -la dist/web/launcher dist/web/launcher/pkg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kirilume-web-wasm
+          path: dist/web/*
+          if-no-files-found: error
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
+
+  # ---------------------------------------------------------------------------
   # Merge gate: always reports, so branch protection can require this single
   # check even for docs-only or draft PRs (where the build jobs are skipped).
   # ---------------------------------------------------------------------------
   ci:
     name: CI
     if: always()
-    needs: [changes, ffmpeg-windows, windows-x64, linux-x64, macos-arm64, android-arm64]
+    needs: [changes, ffmpeg-windows, windows-x64, linux-x64, macos-arm64, android-arm64, web-wasm]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -466,6 +529,7 @@ jobs:
             linux-x64=${{ needs.linux-x64.result }}
             macos-arm64=${{ needs.macos-arm64.result }}
             android-arm64=${{ needs.android-arm64.result }}
+            web-wasm=${{ needs.web-wasm.result }}
         run: |
           set -euo pipefail
           echo "job results: $RESULTS"

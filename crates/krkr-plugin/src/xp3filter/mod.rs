@@ -11,7 +11,7 @@
 mod accessor;
 mod env;
 
-use std::time::Instant;
+use krkr_core::util::Instant;
 
 use krkr_core::filesystem::xp3filter::{Xp3ExtractionFilterInfo, Xp3FilterHook};
 use krkr_core::main::host::host_handle;

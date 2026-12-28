@@ -98,6 +98,8 @@ fn detect_backend() -> Backend {
         .or_else(|| std::env::var("NIMBUS_TVPGL_BACKEND").ok());
     let mode = env.as_deref().map(str::trim).unwrap_or("").to_ascii_lowercase();
     let auto = mode.is_empty() || mode == "auto";
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")))]
+    let _ = auto;
     if matches!(mode.as_str(), "c" | "scalar" | "off" | "0" | "none") {
         return Backend::Scalar;
     }

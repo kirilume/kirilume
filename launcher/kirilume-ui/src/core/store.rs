@@ -1,4 +1,67 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
+
+#[cfg(target_arch = "wasm32")]
+mod fs {
+    //! In-memory stand-in for std::fs so the launcher UI runs in the browser
+    //! (settings/cover library persist for the session only; native builds
+    //! keep std::fs).
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static FILES: RefCell<HashMap<PathBuf, Vec<u8>>> = RefCell::new(HashMap::new());
+    }
+
+    fn not_found() -> io::Error {
+        io::Error::new(io::ErrorKind::NotFound, "wasm memory fs: not found")
+    }
+
+    pub fn create_dir_all(_path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn read_to_string(path: &Path) -> io::Result<String> {
+        FILES.with(|f| {
+            f.borrow()
+                .get(path)
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .ok_or_else(not_found)
+        })
+    }
+
+    pub fn write(path: &Path, data: impl AsRef<[u8]>) -> io::Result<()> {
+        FILES.with(|f| {
+            f.borrow_mut().insert(path.to_path_buf(), data.as_ref().to_vec());
+        });
+        Ok(())
+    }
+
+    pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+        FILES.with(|f| {
+            let mut m = f.borrow_mut();
+            let data = m.remove(from).ok_or_else(not_found)?;
+            m.insert(to.to_path_buf(), data);
+            Ok(())
+        })
+    }
+
+    pub fn remove_file(path: &Path) -> io::Result<()> {
+        FILES.with(|f| f.borrow_mut().remove(path).map(|_| ()).ok_or_else(not_found))
+    }
+
+    pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
+        FILES.with(|f| {
+            let mut m = f.borrow_mut();
+            let data = m.get(from).cloned().ok_or_else(not_found)?;
+            let len = data.len() as u64;
+            m.insert(to.to_path_buf(), data);
+            Ok(len)
+        })
+    }
+}
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -592,6 +655,9 @@ impl LauncherCore {
 
 fn subdirs(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    #[cfg(target_arch = "wasm32")]
+    let _ = dir;
+    #[cfg(not(target_arch = "wasm32"))]
     if let Ok(rd) = fs::read_dir(dir) {
         for entry in rd.flatten() {
             let Ok(file_type) = entry.file_type() else {

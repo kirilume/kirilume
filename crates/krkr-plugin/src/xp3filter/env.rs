@@ -7,7 +7,7 @@
 //! archive reads), so these self-contained classes cover the subset used by
 //! filter scripts.
 
-use std::time::Instant;
+use krkr_core::util::Instant;
 
 use tjs2::{native_class, ObjId, TjsThrow, Value, Vm};
 

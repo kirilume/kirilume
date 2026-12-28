@@ -4,11 +4,12 @@
 //! index blocks (raw or zlib-compressed), `File`/`info`/`segm`/`adlr` chunks,
 //! UTF-16LE storage names and per-segment raw/zlib decoding.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
+
+use crate::filesystem::vfs::{FileReadAt, MemoryReadAt, ReadAt};
 
 pub const XP3_MAGIC: &[u8; 11] = b"XP3\r\n \n\x1a\x8b\x67\x01";
 
@@ -87,46 +88,8 @@ pub struct Xp3Entry {
     pub segments: Xp3Segments,
 }
 
-enum Xp3Source {
-    Memory(Vec<u8>),
-    File { file: RefCell<File>, len: u64 },
-}
-
-impl Xp3Source {
-    fn len(&self) -> u64 {
-        match self {
-            Xp3Source::Memory(d) => d.len() as u64,
-            Xp3Source::File { len, .. } => *len,
-        }
-    }
-
-    fn read_range(&self, offset: u64, size: usize) -> Result<Vec<u8>, String> {
-        if size == 0 {
-            return Ok(Vec::new());
-        }
-        let end = offset
-            .checked_add(size as u64)
-            .ok_or_else(|| "XP3 read size overflow".to_string())?;
-        if end > self.len() {
-            return Err("XP3 read out of range".to_string());
-        }
-        match self {
-            Xp3Source::Memory(d) => Ok(d[offset as usize..end as usize].to_vec()),
-            Xp3Source::File { file, .. } => {
-                let mut f = file.borrow_mut();
-                f.seek(SeekFrom::Start(offset))
-                    .map_err(|e| format!("XP3 seek failed: {}", e))?;
-                let mut buf = vec![0u8; size];
-                f.read_exact(&mut buf)
-                    .map_err(|e| format!("XP3 read failed: {}", e))?;
-                Ok(buf)
-            }
-        }
-    }
-}
-
 pub struct Xp3Archive {
-    source: Xp3Source,
+    source: Arc<dyn ReadAt>,
     entries: Vec<Xp3Entry>,
     lower_index: HashMap<String, usize>,
 }
@@ -183,22 +146,20 @@ impl Xp3Archive {
         if !is_xp3(&data) {
             return Err("not an XP3 archive (bad magic)".to_string());
         }
-        Self::parse(Xp3Source::Memory(data))
+        Self::parse(Arc::new(MemoryReadAt::new(data)))
     }
 
     /// Open an archive file backed by on-demand reads (no full-file copy in
     /// memory; mirrors the reference XP3 archive stream).
     pub fn open_file(path: &Path) -> Result<Self, String> {
-        let file = File::open(path)
+        let source = FileReadAt::open(path)
             .map_err(|e| format!("cannot open {}: {}", path.display(), e))?;
-        let len = file
-            .metadata()
-            .map_err(|e| format!("cannot stat {}: {}", path.display(), e))?
-            .len();
-        let source = Xp3Source::File {
-            file: RefCell::new(file),
-            len,
-        };
+        Self::open_source(Arc::new(source))
+    }
+
+    /// Open an archive from any random-access source (file, block cache,
+    /// in-memory buffer, or a future web backend).
+    pub fn open_source(source: Arc<dyn ReadAt>) -> Result<Self, String> {
         let magic = source
             .read_range(0, XP3_MAGIC.len())
             .map_err(|_| "not an XP3 archive (too short)".to_string())?;
@@ -208,7 +169,7 @@ impl Xp3Archive {
         Self::parse(source)
     }
 
-    fn parse(source: Xp3Source) -> Result<Self, String> {
+    fn parse(source: Arc<dyn ReadAt>) -> Result<Self, String> {
         let mut entries = Vec::new();
         let mut stream_pos = 11u64;
         loop {

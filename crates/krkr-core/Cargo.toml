@@ -8,6 +8,7 @@ description = "Kirikiri engine core: archive, image, media and runtime (storage,
 [dependencies]
 tjs2 = { path = "../tjs2" }
 emote = { path = "../emote" }
+krkr-vfs = { path = "../krkr-vfs" }
 encoding_rs = "0.8.44"
 flate2 = "1"
 png = "0.17"
@@ -15,15 +16,25 @@ jpeg-decoder = "0.3"
 symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "vorbis", "flac", "pcm", "ogg", "wav", "aac", "isomp4"] }
 opus-pure = "0.2.7"
 rust_h264 = "0.6.1"
-libloading = "0.8.9"
 ab_glyph = "0.2.32"
 ttf-parser = "0.25.1"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+
+# Desktop / Android platform dependencies; the wasm32 build runs the engine
+# headless (EmbeddedGame) with no window, GPU presenter, audio device or
+# dynamic FFmpeg loading.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+libloading = "0.8.9"
 softbuffer = "0.4.8"
 winit = "0.30.13"
 wgpu = { version = "27.0.1", default-features = false, features = ["std", "dx12", "vulkan", "gles", "wgsl", "parking_lot"] }
 pollster = "1.0.3"
 cpal = "0.18.2"
+
+# Web (wasm32): wgpu WebGPU backend (async init / map_async), headless.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "27.0.1", default-features = false, features = ["std", "webgpu", "wgsl", "parking_lot", "fragile-send-sync-non-atomic-wasm"] }
+winit = "0.30.13"
 
 # winit needs an Activity glue feature on Android (NativeActivity host).
 [target.'cfg(target_os = "android")'.dependencies]

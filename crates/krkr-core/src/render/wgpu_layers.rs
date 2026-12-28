@@ -48,18 +48,18 @@ fn vs_main(
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let op = in.extra.x;
     let mode = in.extra.y;
+    // WebGPU forbids textureSample in non-uniform control flow (mode is a
+    // flat varying), so sample once up front and branch on the result.
+    let c = textureSample(tex, samp, in.uv);
     if (mode > 3.5) {
-        let c = textureSample(tex, samp, in.uv);
         return vec4<f32>(c.rgb * op, c.a * op);
     }
     if (mode > 2.5) {
-        let c = textureSample(tex, samp, in.uv);
         return vec4<f32>(c.rgb, op);
     }
     if (mode > 1.5) {
         return vec4<f32>(0.0, 0.0, 0.0, op);
     }
-    let c = textureSample(tex, samp, in.uv);
     if (mode > 0.5) {
         return vec4<f32>(c.rgb, 1.0);
     }
@@ -1194,6 +1194,7 @@ pub fn render_window_views(
 }
 
 /// Render and read back the active window's core layer tree (RGBA, alpha 255).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn capture_window_frame(
     vm: &Vm,
     win: ObjId,
@@ -1211,6 +1212,7 @@ pub fn capture_window_frame(
 }
 
 /// Render and read back an explicit multi-root drawing plan.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn capture_window_views(
     vm: &Vm,
     win: ObjId,
@@ -1225,6 +1227,47 @@ pub fn capture_window_views(
     }
     let frame = render_window_views(vm, win, host, ow, oh, views, clear_color, false)?;
     let mut px = host.read_frame(&frame)?;
+    for p in px.chunks_exact_mut(4) {
+        p[3] = 255;
+    }
+    Some((ow, oh, px))
+}
+
+/// wasm: render and read back the active window's core layer tree (the
+/// WebGPU readback awaits the browser `map_async` callback).
+#[cfg(target_arch = "wasm32")]
+pub async fn capture_window_frame_async(
+    vm: &Vm,
+    win: ObjId,
+    host: &Arc<WgpuHost>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if !gpu_layers_enabled() {
+        return None;
+    }
+    let (ow, oh) = crate::classes::layer_core::window_canvas_size(vm, win);
+    if ow == 0 || oh == 0 {
+        return None;
+    }
+    let views = default_window_views(vm, win, ow, oh);
+    capture_window_views_async(vm, win, host, ow, oh, &views, 0xFF000000).await
+}
+
+/// wasm: render and read back an explicit multi-root drawing plan.
+#[cfg(target_arch = "wasm32")]
+pub async fn capture_window_views_async(
+    vm: &Vm,
+    win: ObjId,
+    host: &Arc<WgpuHost>,
+    ow: u32,
+    oh: u32,
+    views: &[GpuRootView],
+    clear_color: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if !gpu_layers_enabled() || ow == 0 || oh == 0 {
+        return None;
+    }
+    let frame = render_window_views(vm, win, host, ow, oh, views, clear_color, false)?;
+    let mut px = host.read_frame_async(&frame).await?;
     for p in px.chunks_exact_mut(4) {
         p[3] = 255;
     }

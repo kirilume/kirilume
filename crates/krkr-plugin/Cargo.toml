@@ -13,7 +13,13 @@ flate2 = "1"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp"] }
 ab_glyph = "0.2.32"
 ttf-parser = "0.25.1"
-wgpu = { version = "27.0.1", default-features = false, features = ["std", "dx12", "vulkan", "gles", "wgsl", "parking_lot"] }
 tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "png-format"] }
 zip = { version = "2.6.1", default-features = false, features = ["deflate-flate2", "flate2"] }
 tar = { version = "0.4.46", default-features = false }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wgpu = { version = "27.0.1", default-features = false, features = ["std", "dx12", "vulkan", "gles", "wgsl", "parking_lot"] }
+
+# Web (wasm32): wgpu WebGPU backend for the DrawDeviceD3D GPU path.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "27.0.1", default-features = false, features = ["std", "webgpu", "wgsl", "parking_lot", "fragile-send-sync-non-atomic-wasm"] }

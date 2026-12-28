@@ -2,7 +2,7 @@
 
 use std::io::Write as IoWrite;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use crate::util::unix_now;
 
 use tjs2::{native_class, ObjId, ObjectData, TjsThrow, Value, Vm};
 
@@ -11,15 +11,11 @@ use crate::classes::layer_methods::read_image_storage;
 use crate::main::host::{arg, arg_bool, arg_f64, arg_i64, arg_str, host_handle};
 
 fn log_line(prefix: &str, text: &str) {
-    println!("{}{}", prefix, text);
-    let _ = std::io::stdout().flush();
+    crate::util::log_line(&format!("{}{}", prefix, text));
 }
 
 fn time_hms() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let secs = unix_now().as_secs();
     let s = secs % 86400;
     format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
 }
@@ -220,10 +216,7 @@ fn same_value(a: &Value, b: &Value) -> bool {
 static UUID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn sys_create_uuid(_vm: &mut Vm, _this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
+    let nanos = unix_now().as_nanos() as u64;
     let seq = UUID_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut x = nanos ^ (seq << 32) ^ (seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let mut next = || -> u64 {

@@ -3,7 +3,7 @@
 //! Rendered over the game view; the engine worker thread is blocked waiting
 //! for the answer.
 
-use std::time::Instant;
+use crate::time::Instant;
 
 use egui::{Align2, Color32, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
 

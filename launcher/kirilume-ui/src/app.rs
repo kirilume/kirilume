@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
-use std::time::{Duration, Instant};
+use crate::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Pos2, Rect, RichText, Sense,
@@ -878,7 +878,7 @@ impl LauncherApp {
                                     theme::DIM,
                                 );
                             }
-                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
                             {
                                 ui.vertical(|ui| {
                                     if ui.add(theme::ghost_button("选择封面…")).clicked() {
@@ -910,7 +910,7 @@ impl LauncherApp {
                             )
                             .wrap(),
                         );
-                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
                         if ui.add(theme::ghost_button("更改启动文件…")).clicked() {
                             action = Some("change_target");
                         }
@@ -999,7 +999,7 @@ impl LauncherApp {
                 }
             }
             Some("pick_cover") => {
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
                 {
                     if let Some(file) = rfd::FileDialog::new()
                         .add_filter("图片", &["png", "jpg", "jpeg", "webp", "bmp", "gif"])
@@ -1025,7 +1025,7 @@ impl LauncherApp {
                 Err(e) => d.status = Some(format!("清除封面失败: {}", e)),
             },
             Some("change_target") => {
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
                 {
                     if let Some(file) = rfd::FileDialog::new()
                         .add_filter("XP3 归档", &["xp3"])
@@ -1095,7 +1095,7 @@ impl LauncherApp {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
                         {
                             ui.label(RichText::new("桌面").size(12.0).color(theme::MUTED));
                             ui.horizontal_wrapped(|ui| {
@@ -1153,7 +1153,7 @@ impl LauncherApp {
                     });
             });
         match action {
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
             Some("pick_file") => {
                 if let Some(file) = rfd::FileDialog::new()
                     .add_filter("XP3 归档", &["xp3"])
@@ -1164,7 +1164,7 @@ impl LauncherApp {
                     return;
                 }
             }
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
             Some("pick_folder") => {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                     self.scan_path(&dir.to_string_lossy(), 2);
@@ -1369,7 +1369,7 @@ impl LauncherApp {
                             Err(e) => self.toast(ToastKind::Error, e.to_string()),
                         }
                     }
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
                     if ui.add(theme::ghost_button("添加目录…")).clicked() {
                         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                             let mut next = dirs.clone();

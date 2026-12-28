@@ -19,14 +19,16 @@
 //! [`set_presenter`].
 
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::main::boot::{boot_vm_with_vfs, handle_script_error, silent_env};
+use crate::util::Instant;
 
 use tjs2::{ObjId, Value, Vm};
 
 use crate::classes::layer_core;
 use crate::classes::layer_input as li;
 use crate::classes::window::WindowState;
-use crate::main::app::{boot_vm_with, handle_script_error};
 use crate::main::host::host_handle;
 
 const SS_SHIFT: i64 = 0x01;
@@ -579,13 +581,7 @@ impl EmbeddedGame {
         data_path: &Path,
         pre_startup: impl FnOnce(&mut Vm),
     ) -> Result<Self, String> {
-        let silent = std::env::var("KRKR_RS_SILENT")
-            .ok()
-            .map(|v| {
-                let s = v.trim().to_ascii_lowercase();
-                !(s.is_empty() || s == "0" || s == "false" || s == "no")
-            })
-            .unwrap_or(false);
+        let silent = silent_env();
         let mut pre = Some(pre_startup);
         let (vm, _host) = {
             let mut hook = |vm: &mut Vm| {
@@ -593,8 +589,24 @@ impl EmbeddedGame {
                     f(vm);
                 }
             };
-            boot_vm_with(data_path, silent, Some(&mut hook))?
+            boot_vm_with_vfs(data_path, silent, Some(&mut hook), None)?
         };
+        Ok(Self {
+            vm,
+            gc_last_len: 0,
+            gc_last_collect: Instant::now(),
+            frame_count: 0,
+            last_frame: None,
+        })
+    }
+
+    /// Boot a game on a custom [`Vfs`](crate::filesystem::vfs::Vfs) storage
+    /// backend (the wasm/web host boots on OPFS this way).
+    pub fn boot_on_vfs(
+        data_path: &Path,
+        vfs: std::sync::Arc<dyn crate::filesystem::vfs::Vfs>,
+    ) -> Result<Self, String> {
+        let (vm, _host) = boot_vm_with_vfs(data_path, silent_env(), None, Some(vfs))?;
         Ok(Self {
             vm,
             gc_last_len: 0,
@@ -717,6 +729,32 @@ impl EmbeddedGame {
             self.gc_last_collect = Instant::now();
         }
         dirty
+    }
+
+    /// wasm: render like [`Self::render_rgba`], but use the async GPU path
+    /// (WebGPU layer renderer / plugin GPU capture) when a host has been
+    /// initialised; falls back to the software compositor otherwise.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn render_rgba_async(&mut self, force: bool) -> (u32, u32, Vec<u8>) {
+        if !force {
+            if let Some(frame) = &self.last_frame {
+                return frame.clone();
+            }
+        }
+        if host_handle(&self.vm).is_none() {
+            return (1, 1, vec![0, 0, 0, 0]);
+        }
+        if let Some(host) = host_handle(&self.vm) {
+            host.borrow_mut().need_render = false;
+        }
+        let frame = if crate::render::wgpu_ctx::current().is_some() {
+            layer_core::render_viewport_frame_async(&mut self.vm).await
+        } else {
+            layer_core::render_viewport_frame(&mut self.vm)
+        };
+        self.frame_count = self.frame_count.saturating_add(1);
+        self.last_frame = Some(frame.clone());
+        frame
     }
 
     /// Render the active window frame to an RGBA canvas (top-down rows).

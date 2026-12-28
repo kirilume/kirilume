@@ -5,12 +5,20 @@
 //! their own textures, pipelines and render into [`FrameTexture`]s, then call
 //! [`WgpuHost::present_frame`] (visible window) or [`WgpuHost::read_frame`]
 //! (offscreen capture).
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
 use std::sync::{Arc, Mutex, OnceLock};
 
 use winit::window::Window;
 
 const PRESENT_WGSL: &str = include_str!("present.wgsl");
+
+fn gpu_log(msg: &str) {
+    #[cfg(target_arch = "wasm32")]
+    crate::util::log_line(msg);
+    #[cfg(not(target_arch = "wasm32"))]
+    eprintln!("{}", msg);
+}
 
 pub const FRAME_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -55,7 +63,17 @@ fn choose_surface_format(caps: &wgpu::SurfaceCapabilities) -> Option<wgpu::Textu
 }
 
 impl WgpuHost {
+    /// Synchronous constructor (native platforms).
+    #[cfg(not(target_arch = "wasm32"))]
     fn new_inner(window: Option<Arc<Window>>, allow_surface: bool) -> Option<Self> {
+        pollster::block_on(Self::new_inner_async(window, allow_surface))
+    }
+
+    /// Async constructor: the browser WebGPU API only exposes adapter/device
+    /// requests as promises, so wasm awaits them instead of blocking.
+    async fn new_inner_async(window: Option<Arc<Window>>, allow_surface: bool) -> Option<Self> {
+        #[cfg(target_arch = "wasm32")]
+        let _ = (&window, allow_surface);
         // Only the Windows fallback below reads WGPU_BACKEND.
         #[cfg_attr(not(windows), allow(unused_variables))]
         let env_backend = std::env::var("WGPU_BACKEND").is_ok();
@@ -72,58 +90,69 @@ impl WgpuHost {
         #[cfg(not(windows))]
         let desc = wgpu::InstanceDescriptor::from_env_or_default();
         let instance = wgpu::Instance::new(&desc);
-        let make_surface = |inst: &wgpu::Instance| match (&window, allow_surface) {
-            (Some(w), true) => match inst.create_surface(w.clone()) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    eprintln!("[wgpu] surface creation failed: {}", e);
-                    None
-                }
-            },
-            _ => None,
+        #[cfg(target_arch = "wasm32")]
+        let make_surface = |_inst: &wgpu::Instance| -> Option<wgpu::Surface<'static>> {
+            // The web host presents RGBA frames itself; no winit surface.
+            None
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let make_surface = |inst: &wgpu::Instance| -> Option<wgpu::Surface<'static>> {
+            match (&window, allow_surface) {
+                (Some(w), true) => match inst.create_surface(w.clone()) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        gpu_log(&format!("[wgpu] surface creation failed: {}", e));
+                        None
+                    }
+                },
+                _ => None,
+            }
         };
         // Only the #[cfg(windows)] fallback below swaps the surface.
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut surface = make_surface(&instance);
-        let mut adapter = pollster::block_on(instance.request_adapter(
+        let mut adapter = instance.request_adapter(
             &wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: surface.as_ref(),
                 force_fallback_adapter: false,
             },
-        ))
+        )
+        .await
         .ok();
         if adapter.is_none() {
-            adapter = pollster::block_on(instance.request_adapter(
+            adapter = instance.request_adapter(
                 &wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::LowPower,
                     compatible_surface: surface.as_ref(),
                     force_fallback_adapter: true,
                 },
-            ))
+            )
+            .await
             .ok();
         }
         #[cfg(windows)]
         if adapter.is_none() && !env_backend {
             let inst2 = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
             let surf2 = make_surface(&inst2);
-            let mut ad = pollster::block_on(inst2.request_adapter(
+            let mut ad = inst2.request_adapter(
                 &wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::HighPerformance,
                     compatible_surface: surf2.as_ref(),
                     force_fallback_adapter: false,
                 },
-            ))
+            )
+            .await
             .ok();
             if ad.is_none() {
-                ad = pollster::block_on(inst2.request_adapter(
-                    &wgpu::RequestAdapterOptions {
+                ad = inst2
+                    .request_adapter(&wgpu::RequestAdapterOptions {
                         power_preference: wgpu::PowerPreference::LowPower,
                         compatible_surface: surf2.as_ref(),
                         force_fallback_adapter: true,
-                    },
-                ))
-                .ok();
+                    })
+                    .await
+                    .ok();
             }
             if ad.is_some() {
                 // Surface keeps the instance alive internally.
@@ -134,23 +163,26 @@ impl WgpuHost {
         let adapter = match adapter {
             Some(a) => a,
             None => {
-                eprintln!("[wgpu] no compatible adapter");
+                gpu_log("[wgpu] no compatible adapter");
                 return None;
             }
         };
         let info = adapter.get_info();
-        let (device, queue) = match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("krkr-wgpu"),
-            ..Default::default()
-        })) {
+        let (device, queue) = match adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("krkr-wgpu"),
+                ..Default::default()
+            })
+            .await
+        {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("[wgpu] device request failed: {}", e);
+                gpu_log(&format!("[wgpu] device request failed: {}", e));
                 return None;
             }
         };
         device.on_uncaptured_error(Arc::new(|err: wgpu::Error| {
-            eprintln!("[wgpu] GPU error: {}", err);
+            gpu_log(&format!("[wgpu] GPU error: {}", err));
         }));
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -249,12 +281,12 @@ impl WgpuHost {
             anisotropy_clamp: 1,
             border_color: None,
         });
-        println!(
+        crate::util::log_line(&format!(
             "kirilume: wgpu runtime: {} ({:?}, surface={})",
             info.name,
             info.backend,
             surface.is_some()
-        );
+        ));
         Some(WgpuHost {
             device,
             queue,
@@ -351,6 +383,13 @@ impl WgpuHost {
     /// same layout as the reference window texture compositor). No-op when
     /// the runtime has no surface (headless/offscreen harness).
     pub fn present_frame(&self, frame: &FrameTexture) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = frame;
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
         let Some(win) = &self.window else { return };
         let sz = win.inner_size();
         let (bw, bh) = (sz.width, sz.height);
@@ -443,10 +482,19 @@ impl WgpuHost {
         self.queue.submit(Some(encoder.finish()));
         drop(st);
         out.present();
+        }
     }
 
     /// Copy a GPU frame back to CPU RGBA (top-down rows).
+    /// Synchronous readback (native platforms).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn read_frame(&self, frame: &FrameTexture) -> Option<Vec<u8>> {
+        pollster::block_on(self.read_frame_async(frame))
+    }
+
+    /// Async readback. On the web, `map_async` resolves through the browser
+    /// event loop, so the caller must await it (the wasm host does).
+    pub async fn read_frame_async(&self, frame: &FrameTexture) -> Option<Vec<u8>> {
         let w = frame.width;
         let h = frame.height;
         if w == 0 || h == 0 {
@@ -488,14 +536,53 @@ impl WgpuHost {
         );
         self.queue.submit(Some(encoder.finish()));
         let slice = buffer.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        match rx.recv() {
-            Ok(Ok(())) => {}
-            _ => return None,
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            match rx.recv() {
+                Ok(Ok(())) => {}
+                _ => return None,
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            use std::future::Future;
+            use std::pin::Pin;
+            use std::task::{Context, Poll, Waker};
+
+            type MapState = (Option<Result<(), wgpu::BufferAsyncError>>, Option<Waker>);
+            let shared: Arc<Mutex<MapState>> = Arc::new(Mutex::new((None, None)));
+            {
+                let shared = shared.clone();
+                slice.map_async(wgpu::MapMode::Read, move |r| {
+                    if let Ok(mut st) = shared.lock() {
+                        st.0 = Some(r);
+                        if let Some(waker) = st.1.take() {
+                            waker.wake();
+                        }
+                    }
+                });
+            }
+            struct MapWait(Arc<Mutex<MapState>>);
+            impl Future for MapWait {
+                type Output = Result<(), wgpu::BufferAsyncError>;
+                fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                    let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(r) = st.0.take() {
+                        return Poll::Ready(r);
+                    }
+                    st.1 = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+            match MapWait(shared).await {
+                Ok(()) => {}
+                _ => return None,
+            }
         }
         let data = slice.get_mapped_range();
         let mut out = Vec::with_capacity(unpadded * h as usize);
@@ -529,16 +616,42 @@ pub fn ensure() -> Option<Arc<WgpuHost>> {
     if !gpu_requested() {
         return None;
     }
-    let mut guard = host_slot().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(host) = guard.as_ref() {
-        return Some(host.clone());
+    #[cfg(target_arch = "wasm32")]
+    {
+        // Never block on the web: only a host initialised via
+        // init_global_async is returned.
+        current()
     }
-    let host = Arc::new(WgpuHost::new_inner(None, false)?);
-    *guard = Some(host.clone());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut guard = host_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(host) = guard.as_ref() {
+            return Some(host.clone());
+        }
+        let host = Arc::new(WgpuHost::new_inner(None, false)?);
+        *guard = Some(host.clone());
+        Some(host)
+    }
+}
+
+/// Initialize the shared runtime asynchronously (wasm/WebGPU): the browser
+/// only resolves adapter/device requests as microtasks, so the web host
+/// awaits this once before rendering.
+#[cfg(target_arch = "wasm32")]
+pub async fn init_global_async() -> Option<Arc<WgpuHost>> {
+    if !gpu_requested() {
+        return None;
+    }
+    if let Some(host) = current() {
+        return Some(host);
+    }
+    let host = Arc::new(WgpuHost::new_inner_async(None, false).await?);
+    *host_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(host.clone());
     Some(host)
 }
 
 /// Initialize/upgrade the shared runtime with a window surface when available.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn init_window(window: Option<Arc<Window>>, allow_surface: bool) -> Option<Arc<WgpuHost>> {
     if !gpu_requested() {
         shutdown();

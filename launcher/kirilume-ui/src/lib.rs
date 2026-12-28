@@ -7,6 +7,18 @@
 //! (`System.inform`, `System.inputString`, the in-game `Window.menu`) is
 //! drawn by egui modals over the canvas.
 
+/// `std::time` shim: `web-time` on wasm32 (browser clock), `std` otherwise.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod time {
+    pub use std::time::*;
+}
+
+/// `std::time` shim: `web-time` on wasm32 (browser clock), `std` otherwise.
+#[cfg(target_arch = "wasm32")]
+pub(crate) mod time {
+    pub use web_time::*;
+}
+
 pub mod app;
 pub mod core;
 pub mod engine;
@@ -285,7 +297,7 @@ pub fn request_file_access() {
 pub fn request_file_access() {}
 
 /// Run the launcher UI on the current thread (desktop entry).
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 pub fn run() {
     let mut size = [1040.0_f32, 640.0_f32];
     if let Ok(v) = std::env::var("KIRILUME_WINDOW") {
@@ -318,7 +330,7 @@ pub fn run() {
 }
 
 /// Window / taskbar icon decoded from the bundled PNG (256px master).
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 fn window_icon() -> Option<egui::IconData> {
     let img = image::load_from_memory(include_bytes!("../assets/icon.png")).ok()?;
     let img = img.resize_exact(256, 256, image::imageops::FilterType::Lanczos3);
@@ -356,4 +368,40 @@ pub extern "Rust" fn android_main(app: android_activity::AndroidApp) {
         options,
         Box::new(|cc| Ok(Box::new(app::LauncherApp::new(&cc.egui_ctx)))),
     );
+}
+
+/// Web entry point: eframe WebRunner (WebGL/glow painter) on .
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen(start)]
+pub fn start_web() {
+    use wasm_bindgen::JsCast;
+
+    let window = match web_sys::window() {
+        Some(w) => w,
+        None => return,
+    };
+    let document = match window.document() {
+        Some(d) => d,
+        None => return,
+    };
+    let canvas = match document
+        .get_element_by_id("kirilume-canvas")
+        .and_then(|el| el.dyn_into::<web_sys::HtmlCanvasElement>().ok())
+    {
+        Some(c) => c,
+        None => return,
+    };
+    let runner = eframe::WebRunner::new();
+    wasm_bindgen_futures::spawn_local(async move {
+        let result = runner
+            .start(
+                canvas,
+                eframe::WebOptions::default(),
+                Box::new(|cc| Ok(Box::new(app::LauncherApp::new(&cc.egui_ctx)))),
+            )
+            .await;
+        if let Err(e) = result {
+            eprintln!("kirilume web start failed: {e:?}");
+        }
+    });
 }

@@ -10,6 +10,8 @@
 // Module `main` mirrors the reference krkr layout (`krkr_core::main::*`).
 #![allow(special_module_name)]
 
+pub mod util;
+
 pub mod classes;
 pub mod filesystem;
 pub mod main;
@@ -17,6 +19,7 @@ pub mod media;
 pub mod render;
 
 pub use filesystem::StorageManager;
+#[cfg(not(target_arch = "wasm32"))]
 pub use main::run_game;
 /// TJS2 VM types, re-exported so embedding hosts can name `&mut tjs2::Vm`
 /// in modal input pumps (`main::embed::set_modal_pump`).

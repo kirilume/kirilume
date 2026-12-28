@@ -17,16 +17,16 @@ fn pump_frames(vm: &mut Vm, n: i64) -> Result<i64, TjsThrow> {
         std::thread::sleep(Duration::from_millis(8));
         let now = host.borrow().tick_ms();
         if let Err(e) = krkr_core::classes::timer::poll_events(vm, now) {
-            krkr_core::main::app::handle_script_error(vm, &host, e);
+            krkr_core::main::handle_script_error(vm, &host, e);
         }
         if let Err(e) = layer_core::poll_transitions(vm, now) {
-            krkr_core::main::app::handle_script_error(vm, &host, e);
+            krkr_core::main::handle_script_error(vm, &host, e);
         }
         if let Err(e) = krkr_core::classes::audio::poll_audio(vm, now) {
-            krkr_core::main::app::handle_script_error(vm, &host, e);
+            krkr_core::main::handle_script_error(vm, &host, e);
         }
         if let Err(e) = krkr_core::classes::video::poll_video(vm, now) {
-            krkr_core::main::app::handle_script_error(vm, &host, e);
+            krkr_core::main::handle_script_error(vm, &host, e);
         }
         {
             let mut hb = host.borrow_mut();
