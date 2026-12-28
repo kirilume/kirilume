@@ -19,7 +19,7 @@ pub mod media;
 pub mod render;
 
 pub use filesystem::StorageManager;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 pub use main::run_game;
 /// TJS2 VM types, re-exported so embedding hosts can name `&mut tjs2::Vm`
 /// in modal input pumps (`main::embed::set_modal_pump`).

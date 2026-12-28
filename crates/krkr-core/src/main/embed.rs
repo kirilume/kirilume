@@ -388,6 +388,14 @@ pub fn key_press(vm: &mut Vm, code: i64) {
 }
 
 /// Keyboard modifier state (egui `Modifiers` mapped by the host).
+///
+/// egui never reports modifier keys as `Key` events, so hosts that drive an
+/// [`EmbeddedGame`] (or the modal input pump) would otherwise never deliver
+/// `onKeyDown`/`onKeyUp` for Shift/Ctrl/Alt nor record them in `key_state`.
+/// The standalone winit host does dispatch them (`map_key` maps them to
+/// 16/17/18); synthesize the same transitions here so KAG's
+/// `key == VK_CONTROL && getKeyState(VK_CONTROL)` skip logic (and any other
+/// modifier-key binding) behaves identically in both hosts.
 pub fn set_modifiers(vm: &mut Vm, shift: bool, ctrl: bool, alt: bool) {
     let mut m = 0;
     if shift {
@@ -399,8 +407,23 @@ pub fn set_modifiers(vm: &mut Vm, shift: bool, ctrl: bool, alt: bool) {
     if alt {
         m |= SS_ALT;
     }
-    if let Some(h) = host_handle(vm) {
-        h.borrow_mut().embed_input.mods = m;
+    let prev = match host_handle(vm) {
+        Some(h) => {
+            let mut hb = h.borrow_mut();
+            let prev = hb.embed_input.mods;
+            hb.embed_input.mods = m;
+            prev
+        }
+        None => return,
+    };
+    for (bit, vk) in [(SS_SHIFT, 16), (SS_CTRL, 17), (SS_ALT, 18)] {
+        let was = prev & bit != 0;
+        let now = m & bit != 0;
+        if now && !was {
+            key_down(vm, vk, false);
+        } else if !now && was {
+            key_up(vm, vk);
+        }
     }
 }
 

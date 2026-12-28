@@ -408,10 +408,30 @@ pub fn layer_load_images(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Val
         }
     }
     mark_render(vm);
+    // Photoshop trims layer images on export and records where they belong on
+    // the document in the PNG oFFs/vpAg chunks; scripts (expression diff
+    // loading) position the patch from these instead of the image origin.
+    let placement =
+        read_image_storage(vm, &name).and_then(|b| crate::media::image::png_placement(&b));
     let dict = tjs2::new_dictionary(vm);
     if let Value::Object(id) = dict {
         vm.put_prop(id, "width", Value::Integer(w));
         vm.put_prop(id, "height", Value::Integer(h));
+        if let Some(pl) = placement {
+            vm.put_prop(id, "offs_x", Value::Integer(pl.offs_x));
+            vm.put_prop(id, "offs_y", Value::Integer(pl.offs_y));
+            vm.put_prop(
+                id,
+                "offs_unit",
+                Value::string(if pl.unit_pixel { "pixel" } else { "unknown" }),
+            );
+            if let Some(vw) = pl.vpag_w {
+                vm.put_prop(id, "vpag_w", Value::Integer(vw));
+            }
+            if let Some(vh) = pl.vpag_h {
+                vm.put_prop(id, "vpag_h", Value::Integer(vh));
+            }
+        }
     }
     Ok(dict)
 }

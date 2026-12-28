@@ -1586,6 +1586,15 @@ pub fn poll_video(vm: &mut Vm, now: i64) -> Result<(), TjsThrow> {
             if let Some((_pts, frame)) = presented {
                 if mode == 1 && (l1.is_some() || l2.is_some()) {
                     apply_frame_to_layers(vm, l1, l2, frame);
+                    // Script movie classes (GFX MovieControlLayer, Movie with
+                    // layerResizeMode) copy the decoded image onto the visible
+                    // layer from here, so the reference engine fires the frame
+                    // update event right after assigning the layer bitmaps.
+                    let _ = vm.call_method(
+                        Value::Object(id),
+                        "onFrameUpdate",
+                        vec![Value::Integer(cur_frame)],
+                    );
                 } else if mode != 1 {
                     let ov = OverlayVideoFrame {
                         width: frame.width,
@@ -1598,6 +1607,13 @@ pub fn poll_video(vm: &mut Vm, now: i64) -> Result<(), TjsThrow> {
                     }
                     if let Some(h) = host_handle(vm) {
                         h.borrow_mut().need_render = true;
+                    }
+                    if mode == 2 {
+                        let _ = vm.call_method(
+                            Value::Object(id),
+                            "onFrameUpdate",
+                            vec![Value::Integer(cur_frame)],
+                        );
                     }
                 }
                 if preparing {

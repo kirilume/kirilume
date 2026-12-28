@@ -1,7 +1,7 @@
 <div align="center">
   <img src="launcher/kirilume-ui/assets/icon.png" width="120" alt="Kirilume logo" />
   <h1>Kirilume</h1>
-  <p><b>用 Rust 实现的 Kirikiri（krkr / XP3 + TJS2）视觉小说引擎</b><br/>可直接运行原版游戏与脚本。</p>
+  <p><b>用 Rust 实现的 Kirikiri（krkr / XP3 + TJS2）视觉小说引擎</b>。</p>
   <p>
     <a href="https://github.com/kirilume/kirilume/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/kirilume/kirilume/build.yml?branch=main&style=flat-square&logo=github&label=build" alt="Build status" /></a>
     <a href="https://github.com/kirilume/kirilume/commits/main"><img src="https://img.shields.io/github/last-commit/kirilume/kirilume?style=flat-square&logo=git" alt="Last commit" /></a>
@@ -13,27 +13,26 @@
     <img src="https://img.shields.io/badge/Linux-x64%20AppImage-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux x64 AppImage" />
     <img src="https://img.shields.io/badge/macOS-arm64-000000?style=flat-square&logo=apple&logoColor=white" alt="macOS arm64" />
     <img src="https://img.shields.io/badge/Android-arm64%20APK-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android arm64 APK" />
+    <img src="https://img.shields.io/badge/iOS-arm64%20IPA-000000?style=flat-square&logo=apple&logoColor=white" alt="iOS arm64 IPA" />
     <img src="https://img.shields.io/badge/Web-wasm%20%2B%20OPFS-654FF0?style=flat-square&logo=webassembly&logoColor=white" alt="Web (wasm + OPFS)" />
   </p>
 </div>
 
 ---
 
-桌面与 Android 启动器见 [`launcher/`](launcher/README.md)。
+游戏管理启动器见 [`launcher/`](launcher/README.md)。
 
 ## 🧱 Crate 布局
 
 | crate | 作用 |
 |---|---|
-| `tjs2` | TJS2 脚本引擎：值模型、对象 Arena、词法/语法/编译器、字节码 VM、内建类（**零外部依赖**） |
-| `emote` | E-mote 共享核心移植：PSB 读取、几何、物理、渲染数据（**零外部依赖**） |
+| `tjs2` | TJS2 脚本引擎：值模型、对象 Arena、词法/语法/编译器、字节码 VM、内建类 |
+| `emote` | E-mote 共享核心移植：PSB 读取、几何、物理、渲染数据 |
 | `krkr-core` | 引擎核心：`main/` 主循环与宿主状态、`filesystem/` XP3 与存储、`media/` 图片/字体/音频/视频、`classes/` 原生类、`render/` 软件合成/转场/GPU 呈现 |
 | `krkr-plugin` | Rust 原生内部插件（extrans、DrawDeviceD3D、KAGParserEx、E-mote 等，一个模块对应一个原版插件） |
-| `krkr-vfs` | 零依赖虚拟文件系统：`ReadAt` / `Vfs` 抽象、块缓存与整文件 LRU、wasm 下的 OPFS 后端 |
+| `krkr-vfs` | 虚拟文件系统：`ReadAt` / `Vfs` 抽象、块缓存与整文件 LRU、wasm 下的 OPFS 后端 |
 | `krkr-app` | 命令行入口 `kirilume`（`run` / `check` / `image` / `run-data`） |
 | `krkr-web` | wasm32 无头宿主：在 OPFS 上启动引擎（WebGPU 可用时走 wgpu 异步渲染与回读）并向 canvas 输出 RGBA 帧 |
-
-设计约定：`tjs2` 是自包含的脚本运行时，**刻意保持零外部依赖**；解码库、平台库等只属于其他 crate。
 
 ## 🚀 快速开始
 
@@ -47,6 +46,7 @@ CI 在 PR / push / tag 时构建各平台产物，在 Actions run 的 **Artifact
 | Linux x64 | `kirilume-linux-x64` | `kirilume-linux-x64.AppImage`、`kirilume-linux-x64.tar.gz` |
 | macOS arm64 | `kirilume-macos-arm64` | `kirilume-macos-arm64.tar.gz`（启动器、CLI、`libffmpeg.dylib`） |
 | Android arm64 | `kirilume-android-arm64` | `kirilume-android-arm64.apk` |
+| iOS arm64 | `kirilume-ios-arm64` | `kirilume-ios-arm64.ipa`（ad-hoc 签名，真机需自签安装） |
 
 ### 构建
 
@@ -58,7 +58,7 @@ cd launcher
 cargo build -p kirilume-ui --release                     # 启动器：target/release/kirilume-launcher(.exe)
 ```
 
-Linux 桌面依赖：`pkg-config libasound2-dev libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev`；Android 打包见 [`launcher/README.md`](launcher/README.md#android)。
+Linux 桌面依赖：`pkg-config libasound2-dev libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev`；Android 打包见 [`launcher/README.md`](launcher/README.md#android)，iOS 打包见 [`launcher/README.md`](launcher/README.md#ios)。
 FFmpeg 运行时库不随仓库提交，CI 构建时自动打包；本地可用 `scripts/ci/build-ffmpeg-*.sh` 构建后放到可执行文件旁。
 
 ```bash
@@ -89,8 +89,8 @@ cargo run --bin kirilume -- run-data path/to/game_dir_or_data.xp3
 
 ## 🤝 贡献
 
-欢迎 Issue 和 PR。Issue 请使用模板；PR 需通过 CI。
+欢迎 Issue 和 PR。
 
 ## 📄 许可证
 
-[MIT](LICENSE)。Kirilume 是独立重实现，与原版 Kirikiri 的权利方无关；请使用合法获取的游戏资源。
+[MIT](LICENSE)。

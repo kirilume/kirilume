@@ -7,7 +7,7 @@
 
 `filesystem/storage.rs`。打开游戏时 `StorageManager::open(path)`：
 
-- `path` 是目录：以该目录为 `base_dir`；若存在 `data.xp3` 则自动挂载（对齐原版）。
+- `path` 是目录：以该目录为 `base_dir`；自动挂载主归档——优先 `data.xp3`，否则经 `Vfs::list_dir` 找包含 `startup.tjs` 的非 patch `*.xp3`（`pick_main_archive`；主包不一定叫 data.xp3，如 `main.xp3`、`启动游戏.xp3`）。
 - `path` 是 `.xp3` 文件：`base_dir` 为其父目录，并挂载该归档。
 
 关键路径字段（对应脚本侧 `System.*`）：

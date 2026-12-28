@@ -113,6 +113,10 @@ pub struct LauncherApp {
     file_access_checked: Option<Instant>,
     /// Android: whether the system grant UI was already opened automatically.
     file_access_prompted: bool,
+    /// Android: game id whose launch target is being changed via the system
+    /// file picker (`None` = picking a new game to add).
+    #[cfg(target_os = "android")]
+    android_pick_for: Option<i64>,
 }
 
 pub struct SelfTest {
@@ -160,6 +164,8 @@ impl LauncherApp {
             file_access: crate::file_access_granted(),
             file_access_checked: None,
             file_access_prompted: false,
+            #[cfg(target_os = "android")]
+            android_pick_for: None,
             selftest: std::env::var("KIRILUME_SELFTEST")
                 .ok()
                 .filter(|v| !v.trim().is_empty())
@@ -263,6 +269,43 @@ impl LauncherApp {
                 self.refresh();
             }
             Err(e) => self.toast(ToastKind::Error, e.to_string()),
+        }
+    }
+
+    /// Poll the Android system file picker launched from the add dialog or
+    /// the detail panel's "更改启动文件…" button.
+    #[cfg(target_os = "android")]
+    fn poll_android_pick(&mut self) {
+        if !crate::android_pick_pending() {
+            return;
+        }
+        let dest = self.data_dir.join("picked");
+        match crate::poll_android_pick(&dest) {
+            crate::AndroidPick::Pending => {}
+            crate::AndroidPick::Canceled => self.android_pick_for = None,
+            crate::AndroidPick::Failed => {
+                self.android_pick_for = None;
+                self.toast(ToastKind::Error, "读取所选文件失败");
+            }
+            crate::AndroidPick::Picked(path) => {
+                if let Some(game_id) = self.android_pick_for.take() {
+                    match self.core.set_launch_target(game_id, &path) {
+                        Ok(updated) => {
+                            if let Some(d) = self.detail.as_mut() {
+                                if d.game_id == game_id {
+                                    d.target_text = updated.path.clone();
+                                    d.status = Some("启动文件已更新".to_string());
+                                }
+                            }
+                            self.refresh();
+                            self.toast(ToastKind::Success, "启动文件已更新");
+                        }
+                        Err(e) => self.toast(ToastKind::Error, e.to_string()),
+                    }
+                } else {
+                    self.scan_path(&path.to_string_lossy(), 1);
+                }
+            }
         }
     }
 
@@ -376,6 +419,8 @@ impl eframe::App for LauncherApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_running(&ctx);
+        #[cfg(target_os = "android")]
+        self.poll_android_pick();
         self.selftest_step(&ctx);
         if self.running.is_some() {
             self.draw_game(ui);
@@ -910,7 +955,7 @@ impl LauncherApp {
                             )
                             .wrap(),
                         );
-                        #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+                        #[cfg(not(any(target_os = "ios", target_arch = "wasm32")))]
                         if ui.add(theme::ghost_button("更改启动文件…")).clicked() {
                             action = Some("change_target");
                         }
@@ -969,7 +1014,11 @@ impl LauncherApp {
                             a
                         },
                     );
-                    action = left_action.or(right_action);
+                    // Footer buttons only fill in when no in-dialog button
+                    // (cover / launch target) already requested an action.
+                    if let Some(a) = left_action.or(right_action) {
+                        action = Some(a);
+                    }
 
             });
 
@@ -1024,8 +1073,19 @@ impl LauncherApp {
                 }
                 Err(e) => d.status = Some(format!("清除封面失败: {}", e)),
             },
+            #[cfg(not(any(target_os = "ios", target_arch = "wasm32")))]
             Some("change_target") => {
-                #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+                #[cfg(target_os = "android")]
+                {
+                    self.android_pick_for = Some(d.game_id);
+                    if crate::android_pick_file() {
+                        d.status = Some("请在系统文件选择器中选择 .xp3 主包…".to_string());
+                    } else {
+                        self.android_pick_for = None;
+                        d.status = Some("无法打开系统文件选择器".to_string());
+                    }
+                }
+                #[cfg(not(target_os = "android"))]
                 {
                     if let Some(file) = rfd::FileDialog::new()
                         .add_filter("XP3 归档", &["xp3"])
@@ -1095,13 +1155,14 @@ impl LauncherApp {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+                        #[cfg(not(any(target_os = "ios", target_arch = "wasm32")))]
                         {
-                            ui.label(RichText::new("桌面").size(12.0).color(theme::MUTED));
+                            ui.label(RichText::new("选择游戏文件").size(12.0).color(theme::MUTED));
                             ui.horizontal_wrapped(|ui| {
                                 if ui.add(theme::primary_button("选择游戏文件 (.xp3)")).clicked() {
                                     action = Some("pick_file");
                                 }
+                                #[cfg(not(target_os = "android"))]
                                 if ui.add(theme::ghost_button("扫描文件夹…")).clicked() {
                                     action = Some("pick_folder");
                                 }
@@ -1113,10 +1174,15 @@ impl LauncherApp {
                                 .size(12.0)
                                 .color(theme::MUTED),
                         );
+                        let hint = if cfg!(target_os = "ios") {
+                            default_scan_path()
+                        } else {
+                            "/storage/emulated/0/Games".to_string()
+                        };
                         ui.add(
                             egui::TextEdit::singleline(&mut self.add_path)
                                 .desired_width(f32::INFINITY)
-                                .hint_text("/storage/emulated/0/Games"),
+                                .hint_text(hint),
                         );
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("深度").size(12.0).color(theme::MUTED));
@@ -1144,6 +1210,20 @@ impl LauncherApp {
                                     }
                                 }
                             });
+                        } else if cfg!(target_os = "ios") {
+                            // Games copied into the app's Documents folder via
+                            // the Files app / Finder (Info.plist file sharing).
+                            let docs = default_scan_path();
+                            if !docs.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .selectable_label(self.add_path == docs, docs.as_str())
+                                        .clicked()
+                                    {
+                                        self.add_path = docs.clone();
+                                    }
+                                });
+                            }
                         }                    });
                     ui.add_space(4.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1153,8 +1233,18 @@ impl LauncherApp {
                     });
             });
         match action {
-            #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+            #[cfg(not(any(target_os = "ios", target_arch = "wasm32")))]
             Some("pick_file") => {
+                #[cfg(target_os = "android")]
+                {
+                    self.android_pick_for = None;
+                    if crate::android_pick_file() {
+                        self.show_add = false;
+                        return;
+                    }
+                    self.toast(ToastKind::Error, "无法打开系统文件选择器");
+                }
+                #[cfg(not(target_os = "android"))]
                 if let Some(file) = rfd::FileDialog::new()
                     .add_filter("XP3 归档", &["xp3"])
                     .pick_file()
@@ -1164,7 +1254,7 @@ impl LauncherApp {
                     return;
                 }
             }
-            #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+            #[cfg(all(not(target_os = "android"), not(any(target_os = "ios", target_arch = "wasm32"))))]
             Some("pick_folder") => {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                     self.scan_path(&dir.to_string_lossy(), 2);
@@ -1385,7 +1475,7 @@ impl LauncherApp {
                     }
                 });
                 ui.add_space(8.0);
-                if cfg!(target_os = "android") {
+                if cfg!(any(target_os = "android", target_os = "ios")) {
                     section(ui, "手机虚拟控件", |ui| {
                         ui.add(
                             egui::Label::new(
@@ -1475,7 +1565,8 @@ impl LauncherApp {
 
     fn draw_game(&mut self, root: &mut egui::Ui) {
         let ctx = root.ctx().clone();
-        let android = cfg!(target_os = "android");
+        // iOS uses the same touch-first (virtual controls + gestures) path.
+        let mobile = cfg!(any(target_os = "android", target_os = "ios"));
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Color32::BLACK).inner_margin(Margin::ZERO))
             .show(root, |ui| {
@@ -1521,7 +1612,7 @@ impl LauncherApp {
                 let blocked = self.host_ui.is_some() || self.block_input_frame;
                 let mut ui_rects: Vec<Rect> = Vec::new();
 
-                if android && !blocked {
+                if mobile && !blocked {
                     // Raw-touch driven overlays: virtual keyboard first, then
                     // the virtual mouse cursor above it (NimbusVN view order).
                     let show_kb = self.vprefs.keyboard_on
@@ -1566,7 +1657,7 @@ impl LauncherApp {
                 }
 
                 // egui overlay UI (toolbar / settings / key picker / layout bar / IME).
-                if android && !blocked {
+                if mobile && !blocked {
                     let mut outcome = VUiOutcome::default();
                     let mut cmds: Vec<EngineCommand> = Vec::new();
                     if self.vprefs.show_toolbar {
@@ -1645,12 +1736,12 @@ impl LauncherApp {
                 }
 
                 if blocked
-                    || (android && (self.vpanel.settings_open || self.vpanel.picking.is_some()))
+                    || (mobile && (self.vpanel.settings_open || self.vpanel.picking.is_some()))
                 {
-                    if android {
+                    if mobile {
                         self.release_game_input(draw_rect, canvas);
                     }
-                } else if android {
+                } else if mobile {
                     self.android_game_input(&ctx, rect, draw_rect, canvas, &ui_rects);
                 } else {
                     self.desktop_game_input(&ctx, draw_rect, canvas);
@@ -2093,7 +2184,7 @@ fn data_dir() -> PathBuf {
             return PathBuf::from(appdata).join("app.kirilume.launcher");
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         if let Ok(home) = std::env::var("HOME") {
             return PathBuf::from(home)
@@ -2108,7 +2199,12 @@ fn data_dir() -> PathBuf {
         }
         return PathBuf::from("/data/local/tmp/kirilume-data");
     }
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ))]
     {
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
             return PathBuf::from(xdg).join("app.kirilume.launcher");
@@ -2126,6 +2222,16 @@ fn default_scan_path() -> String {
     #[cfg(target_os = "android")]
     {
         return "/storage/emulated/0/Games".to_string();
+    }
+    #[cfg(target_os = "ios")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home)
+                .join("Documents")
+                .to_string_lossy()
+                .into_owned();
+        }
+        return String::new();
     }
     #[allow(unreachable_code)]
     String::new()

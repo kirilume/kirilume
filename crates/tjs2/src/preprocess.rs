@@ -21,29 +21,38 @@
 //! still reports original line numbers.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
 
 use crate::CompileError;
 
 /// TJS2 version hex (`major * 0x1000000 + minor * 0x10000 + release`, 2.4.28).
 pub const TJS_VERSION_HEX: i64 = 2 * 0x100_0000 + 4 * 0x1_0000 + 28;
 
-/// Preprocessor variables (reference `tTJS::PPValues`) persist across
-/// scripts: `@set (APPEND_EXTENTION = 1)` must affect later compilations.
-fn pp_vars() -> &'static Mutex<HashMap<String, i64>> {
-    static PP_VARS: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
-    PP_VARS.get_or_init(|| {
+/// Preprocessor variables (reference `tTJS::PPValues`). They belong to one
+/// script engine (VM) and persist across compilations in that VM, so
+/// `@set (APPEND_EXTENTION = 1)` affects later scripts. A new VM starts with
+/// a fresh table: variables must not leak across game sessions in one process.
+#[derive(Clone, Debug)]
+pub struct PpVars {
+    vars: HashMap<String, i64>,
+}
+
+impl Default for PpVars {
+    fn default() -> Self {
         let mut vars = HashMap::new();
         vars.insert("version".to_string(), TJS_VERSION_HEX);
-        Mutex::new(vars)
-    })
+        Self { vars }
+    }
 }
 
 /// Preprocess `src`, returning source of the same length with directives and
 /// inactive conditional blocks blanked out (newlines preserved).
 pub fn preprocess(src: &str) -> Result<String, CompileError> {
-    let mut vars = pp_vars().lock().unwrap_or_else(|e| e.into_inner());
-    preprocess_with_vars(src, &mut vars)
+    preprocess_with_pp(src, &mut PpVars::default())
+}
+
+/// Like [`preprocess`], using the script engine's persistent PP variables.
+pub fn preprocess_with_pp(src: &str, pp: &mut PpVars) -> Result<String, CompileError> {
+    preprocess_with_vars(src, &mut pp.vars)
 }
 
 fn preprocess_with_vars(
@@ -674,9 +683,38 @@ mod tests {
 
     #[test]
     fn pp_variables_persist_across_compilations() {
-        let _ = preprocess("@set(TJS_PP_PERSIST_TEST = 1)\n");
-        let lines = active_lines("@if (TJS_PP_PERSIST_TEST)\nvar persisted = 1;\n@endif\n");
+        let mut pp = PpVars::default();
+        preprocess_with_pp("@set(TJS_PP_PERSIST_TEST = 1)\n", &mut pp).unwrap();
+        let out = preprocess_with_pp(
+            "@if (TJS_PP_PERSIST_TEST)\nvar persisted = 1;\n@endif\n",
+            &mut pp,
+        )
+        .unwrap();
+        let lines: Vec<String> = out
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
         assert_eq!(lines, vec!["var persisted = 1;"]);
+    }
+
+    #[test]
+    fn pp_variables_are_isolated_between_engines() {
+        let mut engine_a = PpVars::default();
+        preprocess_with_pp("@set(TJS_PP_ISOLATION_TEST = 1)\n", &mut engine_a).unwrap();
+
+        let mut engine_b = PpVars::default();
+        let out = preprocess_with_pp(
+            "@if (TJS_PP_ISOLATION_TEST)\nvar leaked = 1;\n@endif\n",
+            &mut engine_b,
+        )
+        .unwrap();
+        let lines: Vec<String> = out
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert!(lines.is_empty(), "PP vars leaked between engines: {:?}", lines);
     }
 
     #[test]

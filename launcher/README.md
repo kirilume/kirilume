@@ -156,6 +156,26 @@ adb shell appops set app.kirilume.launcher MANAGE_EXTERNAL_STORAGE allow
 - `vendor/android-activity` 为修补版：生命周期 / 窗口回调不再阻塞 Java UI 线程
   （引擎线程可能正阻塞在宿主对话框 / 启动脚本里，避免 ANR）
 
+## iOS
+
+`kirilume-ui` 的桌面入口（`main`）直接编成 `aarch64-apple-ios` 可执行文件：winit 在 iOS 上调用
+`UIApplicationMain` 建立窗口，eframe 走 wgpu（Metal）。需要 macOS + Xcode 命令行工具（iPhoneOS SDK）
+与 Rust 目标 `aarch64-apple-ios`：
+
+```bash
+rustup target add aarch64-apple-ios
+./scripts/build-ios-app.sh ../kirilume-ios-arm64.ipa   # 在 launcher 目录下执行
+```
+
+- 启动器在 iOS 上复用移动端触摸路径（虚拟鼠标 / 虚拟键盘 / 三指菜单与 Android 相同）；数据目录为
+  `<沙盒>/Library/Application Support/app.kirilume.launcher`，游戏放到 `<沙盒>/Documents` 即可扫描
+  （Info.plist 开启 `UIFileSharingEnabled` / `LSSupportsOpeningDocumentsInPlace`，可在「文件」App
+  或 Finder 中拷入，默认扫描路径就是该目录）
+- 中文字体使用内置 `DroidSansFallback`（与 wasm 相同），不依赖系统字体路径
+- 产物 `Kirilume.app` 以 ad-hoc 签名（`codesign --sign -`）打包成 IPA，未使用 Apple 开发者证书：
+  真机安装需用你自己的 Apple ID / 证书通过 AltStore、Sideloadly 等工具重签；CI 不需要任何 Apple 账号
+- 暂未打包 FFmpeg 动态库（iOS 不允许加载签名外的动态库），影片回退到内置 Rust MP4/H.264/AAC 后端
+
 ## 目录结构
 
 ```
@@ -181,7 +201,9 @@ launcher/
 │   ├── tests/core.rs           # 探测、扫描、时长、崩溃回收、封面、手动覆盖等 9 项单测
 │   └── (单元测试：手势 20 项 + 虚拟键盘 7 项 + 触摸手势 12 项，共 39 项)
 ├── android/                # 最小 Gradle 工程（NativeActivity + 图标资源）
+├── ios/Info.plist          # iOS 应用清单（文件共享、图标、最低 iOS 15）
 ├── scripts/build-android-lib.mjs # 交叉编译 kirilume-ui → jniLibs/arm64-v8a/libkirilume_ui.so
+├── scripts/build-ios-app.sh      # 交叉编译 kirilume-ui → Kirilume.app → ad-hoc 签名 IPA
 ├── vendor/android-activity/    # 修补版 android-activity（仅 Android 目标使用）
 ├── .cargo/config.toml          # 仅 launcher workspace 生效的 crates 镜像（可删）
 └── Cargo.toml                  # 独立 workspace：仅 kirilume-ui（附 android-activity 补丁）

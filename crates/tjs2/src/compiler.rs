@@ -28,11 +28,18 @@ use crate::bytecode::{
 };
 use crate::lexer;
 use crate::parser::Parser;
+use crate::preprocess::PpVars;
 use crate::CompileError;
 
 /// Lex, parse and compile `src` into a runnable [`Program`].
 pub fn compile(src: &str) -> Result<Program, CompileError> {
-    compile_with_mode(src, false, false)
+    compile_with_mode(src, false, false, &mut PpVars::default())
+}
+
+/// Like [`compile`], using the script engine's persistent PP variables
+/// (`tTJS::PPValues`).
+pub fn compile_pp(src: &str, pp: &mut PpVars) -> Result<Program, CompileError> {
+    compile_with_mode(src, false, false, pp)
 }
 
 /// Compile in TJS2 expression mode (`TVPExecuteExpression` / `Scripts.eval`).
@@ -41,13 +48,24 @@ pub fn compile(src: &str) -> Result<Program, CompileError> {
 /// requested, emits a `return` token before the first token so the value of
 /// the expression becomes the script's completion value.
 pub fn compile_expression(src: &str, result_needed: bool) -> Result<Program, CompileError> {
-    compile_with_mode(src, true, result_needed)
+    compile_expression_pp(src, result_needed, &mut PpVars::default())
+}
+
+/// Like [`compile_expression`], using the script engine's persistent PP
+/// variables.
+pub fn compile_expression_pp(
+    src: &str,
+    result_needed: bool,
+    pp: &mut PpVars,
+) -> Result<Program, CompileError> {
+    compile_with_mode(src, true, result_needed, pp)
 }
 
 fn compile_with_mode(
     src: &str,
     expr_mode: bool,
     result_needed: bool,
+    pp: &mut PpVars,
 ) -> Result<Program, CompileError> {
     let owned;
     let src = if expr_mode {
@@ -56,7 +74,7 @@ fn compile_with_mode(
     } else {
         src
     };
-    let preprocessed = crate::preprocess::preprocess(src)?;
+    let preprocessed = crate::preprocess::preprocess_with_pp(src, pp)?;
     let mut toks = lexer::tokenize(&preprocessed)?;
     if expr_mode && result_needed {
         toks.insert(0, lexer::Token { tok: lexer::Tok::Return, line: 1 });

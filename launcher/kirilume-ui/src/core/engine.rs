@@ -143,10 +143,6 @@ impl EngineDetector for KrkrDetector {
     }
 
     fn probe_dir(&self, dir: &Path) -> Option<PathBuf> {
-        let data_xp3 = dir.join("data.xp3");
-        if data_xp3.is_file() && is_xp3_file(&data_xp3) {
-            return Some(data_xp3);
-        }
         let mut archives: Vec<PathBuf> = Vec::new();
         if let Ok(rd) = std::fs::read_dir(dir) {
             for entry in rd.flatten() {
@@ -158,13 +154,19 @@ impl EngineDetector for KrkrDetector {
         }
         archives.sort();
         // The main archive is not always named data.xp3 (main.xp3, 启动游戏.xp3,
-        // game.xp3, ...): prefer the archive that actually holds startup.tjs,
-        // but never pick a patch overlay (patch.xp3 / patch2.xp3 / ...): those
-        // may also replace startup.tjs yet are not bootable on their own.
-        if let Some(main) = archives
+        // game.xp3, ...): prefer the archive that actually holds startup.tjs
+        // (data.xp3 wins ties), never pick a patch overlay (patch.xp3 /
+        // patch2.xp3 / ...): those may also replace startup.tjs yet are not
+        // bootable on their own.
+        let main = archives
             .iter()
-            .find(|a| !is_patch_archive(a) && super::xp3::xp3_contains_entry(a, "startup.tjs"))
-        {
+            .find(|a| is_data_xp3(a) && super::xp3::xp3_contains_entry(a, "startup.tjs"))
+            .or_else(|| {
+                archives.iter().find(|a| {
+                    !is_patch_archive(a) && super::xp3::xp3_contains_entry(a, "startup.tjs")
+                })
+            });
+        if let Some(main) = main {
             return Some(main.clone());
         }
         if dir.join("startup.tjs").is_file() {
@@ -178,7 +180,13 @@ impl EngineDetector for KrkrDetector {
     }
 
     fn probe_file(&self, file: &Path) -> Option<PathBuf> {
-        if has_ext_ci(file, "xp3") && is_xp3_file(file) {
+        // Standalone archives: any *.xp3 that can actually boot (contains
+        // startup.tjs); patch overlays and resource archives are rejected.
+        if has_ext_ci(file, "xp3")
+            && is_xp3_file(file)
+            && !is_patch_archive(file)
+            && super::xp3::xp3_contains_entry(file, "startup.tjs")
+        {
             Some(file.to_path_buf())
         } else {
             None
@@ -194,6 +202,13 @@ pub fn is_xp3_file(path: &Path) -> bool {
     };
     let mut magic = [0u8; 11];
     file.read_exact(&mut magic).is_ok() && &magic == XP3_MAGIC
+}
+
+fn is_data_xp3(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("data"))
+        .unwrap_or(false)
 }
 
 pub fn has_ext_ci(path: &Path, ext: &str) -> bool {
@@ -243,7 +258,7 @@ pub fn title_for_target(target: &Path) -> String {
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if stem.eq_ignore_ascii_case("data") {
+    if is_generic_main_stem(&stem) {
         if let Some(parent) = target.parent() {
             let name = dir_name(parent);
             if !name.is_empty() {
@@ -260,6 +275,14 @@ pub fn title_for_target(target: &Path) -> String {
     } else {
         stem
     }
+}
+
+/// Main archives with generic names (data.xp3, 启动游戏.xp3, start.xp3, ...):
+/// the containing folder is the better title for those.
+fn is_generic_main_stem(stem: &str) -> bool {
+    let lower = stem.to_ascii_lowercase();
+    matches!(lower.as_str(), "data" | "start" | "startup")
+        || matches!(stem, "启动游戏" | "开始游戏" | "主程序")
 }
 
 fn dir_name(dir: &Path) -> String {

@@ -100,6 +100,42 @@ fn to_slash(s: &str) -> String {
     s.replace('\\', "/")
 }
 
+/// Pick the bootable archive of a game directory: `data.xp3` when present,
+/// otherwise the non-patch `*.xp3` that contains `startup.tjs` (the main
+/// archive is not always named data.xp3: main.xp3, 启动游戏.xp3, ...).
+/// Falls back to the first non-patch archive when no loose `startup.tjs`
+/// exists in the directory; loose-file projects return `None`.
+pub fn pick_main_archive(vfs: &dyn Vfs, base_dir: &Path) -> Option<PathBuf> {
+    let data_xp3 = base_dir.join("data.xp3");
+    if vfs.is_file(&data_xp3) {
+        return Some(data_xp3);
+    }
+    let mut archives: Vec<String> = vfs
+        .list_dir(base_dir)
+        .ok()?
+        .into_iter()
+        .filter(|n| {
+            let lower = n.to_ascii_lowercase();
+            lower.ends_with(".xp3") && !lower.contains("patch")
+        })
+        .collect();
+    archives.sort();
+    for name in &archives {
+        let p = base_dir.join(name);
+        if let Ok(src) = vfs.open_read(&p) {
+            if let Ok(a) = Xp3Archive::open_source(src) {
+                if a.exists("startup.tjs") {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    if vfs.is_file(&base_dir.join("startup.tjs")) {
+        return None;
+    }
+    archives.first().map(|n| base_dir.join(n))
+}
+
 impl StorageManager {
     pub fn open(path: &Path) -> Result<Self, String> {
         let native: Arc<dyn Vfs> = Arc::new(NativeVfs::new());
@@ -157,11 +193,12 @@ impl StorageManager {
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "data.xp3".to_string());
             sm.mount_archive_file(&name, "", &f)?;
-        } else {
-            // Automatically mount data.xp3 if present (like the original engine).
-            let data_xp3 = sm.base_dir.join("data.xp3");
-            if sm.vfs.is_file(&data_xp3) {
-                let _ = sm.mount_archive_file("data.xp3", "", &data_xp3);
+        } else if let Some(main) = pick_main_archive(sm.vfs.as_ref(), &sm.base_dir) {
+            // Auto-mount the main archive: data.xp3 when present, otherwise
+            // the game's real main archive (main.xp3, 启动游戏.xp3, ...).
+            if let Some(name) = main.file_name().and_then(|n| n.to_str()) {
+                let name = name.to_string();
+                let _ = sm.mount_archive_file(&name, "", &main);
             }
         }
         Ok(sm)
@@ -1359,6 +1396,77 @@ mod tests {
         assert_eq!(sm.read("savedata/b.bin").unwrap(), b"hello");
         assert!(sm.delete_local("savedata/b.bin"));
         assert!(sm.read("savedata/b.bin").is_none());
+    }
+
+    /// Minimal XP3 with one raw (stored) entry.
+    fn tiny_xp3(name: &str, content: &[u8]) -> Vec<u8> {
+        let chunk = |tag: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(tag);
+            v.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            v.extend_from_slice(payload);
+            v
+        };
+        let file_data_off = (11 + 8) as u64;
+        let mut info = Vec::new();
+        info.extend_from_slice(&0u32.to_le_bytes());
+        info.extend_from_slice(&(content.len() as u64).to_le_bytes());
+        info.extend_from_slice(&(content.len() as u64).to_le_bytes());
+        let units: Vec<u16> = name.encode_utf16().collect();
+        info.extend_from_slice(&(units.len() as u16).to_le_bytes());
+        for u in &units {
+            info.extend_from_slice(&u.to_le_bytes());
+        }
+        let mut segm = Vec::new();
+        segm.extend_from_slice(&0u32.to_le_bytes());
+        segm.extend_from_slice(&file_data_off.to_le_bytes());
+        segm.extend_from_slice(&(content.len() as u64).to_le_bytes());
+        segm.extend_from_slice(&(content.len() as u64).to_le_bytes());
+        let mut file_payload = Vec::new();
+        file_payload.extend(chunk(b"info", &info));
+        file_payload.extend(chunk(b"segm", &segm));
+        let index = chunk(b"File", &file_payload);
+        let mut xp3 = Vec::new();
+        xp3.extend_from_slice(crate::filesystem::archive::XP3_MAGIC);
+        let index_off = 11 + 8 + content.len() as u64;
+        xp3.extend_from_slice(&index_off.to_le_bytes());
+        xp3.extend_from_slice(content);
+        xp3.push(0u8);
+        xp3.extend_from_slice(&(index.len() as u64).to_le_bytes());
+        xp3.extend_from_slice(&index);
+        xp3
+    }
+
+    #[test]
+    fn directory_boot_finds_main_archive_not_named_data_xp3() {
+        let vfs = Arc::new(MemoryVfs::new());
+        // Main archive with an arbitrary name, plus a patch overlay (which is
+        // not a valid standalone archive) and an unrelated resource archive.
+        vfs.insert(
+            &PathBuf::from("/game/main.xp3"),
+            tiny_xp3("startup.tjs", b"global.main = 1;"),
+        );
+        vfs.insert(
+            &PathBuf::from("/game/res.xp3"),
+            tiny_xp3("bg.png", b"not a startup archive"),
+        );
+        vfs.insert(&PathBuf::from("/game/patch.xp3"), b"garbage".to_vec());
+        let sm = StorageManager::open_with(Path::new("/game"), vfs.clone()).unwrap();
+        assert_eq!(sm.read("startup.tjs").unwrap(), b"global.main = 1;");
+
+        let picked = pick_main_archive(vfs.as_ref(), Path::new("/game")).unwrap();
+        assert_eq!(picked, PathBuf::from("/game/main.xp3"));
+
+        // data.xp3 still wins when present.
+        let vfs2 = Arc::new(MemoryVfs::new());
+        vfs2.insert(&PathBuf::from("/g/data.xp3"), tiny_xp3("startup.tjs", b"d"));
+        vfs2.insert(&PathBuf::from("/g/aaa.xp3"), tiny_xp3("startup.tjs", b"a"));
+        let sm2 = StorageManager::open_with(Path::new("/g"), vfs2.clone()).unwrap();
+        assert_eq!(sm2.read("startup.tjs").unwrap(), b"d");
+        assert_eq!(
+            pick_main_archive(vfs2.as_ref(), Path::new("/g")).unwrap(),
+            PathBuf::from("/g/data.xp3")
+        );
     }
 
     #[test]

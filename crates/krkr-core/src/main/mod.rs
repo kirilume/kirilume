@@ -1,6 +1,9 @@
 //! Main loop, event management and engine host state.
 
-#[cfg(not(target_arch = "wasm32"))]
+// The standalone winit host (`app`) relies on `EventLoopExtRunOnDemand`,
+// which winit does not provide on iOS; iOS hosts embed the engine through
+// `EmbeddedGame` instead.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 pub mod app;
 pub mod boot;
 pub mod embed;
@@ -11,11 +14,11 @@ pub mod input;
 pub mod plugin;
 pub mod velocity;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 pub use app::run_game;
 #[cfg(target_os = "android")]
 pub use app::run_game_android;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 pub use app::request_exit;
 pub use boot::handle_script_error;
 pub use embed::{EmbeddedGame, TouchKind};

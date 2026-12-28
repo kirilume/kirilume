@@ -154,6 +154,16 @@ globalThis.__krkr_opfs = {
   opfs_exists_file(path) {
     return handles.has(path) ? 1 : 0;
   },
+  opfs_list_dir(path) {
+    const prefix = path ? path + "/" : "";
+    const out = [];
+    for (const key of handles.keys()) {
+      if (!key.startsWith(prefix)) continue;
+      const rest = key.slice(prefix.length);
+      if (rest && !rest.includes("/")) out.push(rest);
+    }
+    return out;
+  },
   opfs_log(msg) {
     log(msg);
   },

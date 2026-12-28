@@ -151,6 +151,8 @@ pub struct Vm {
     /// When > 0, dictionary `this` lookups fall back to the global object.
     /// Used while running `finalize` callbacks (engine-internal invalidation).
     pub(crate) dict_global_fallback: u32,
+    /// Preprocessor variables (`tTJS::PPValues`) of this script engine.
+    pp_vars: crate::preprocess::PpVars,
 }
 
 struct Frame {
@@ -340,6 +342,7 @@ impl Vm {
             legacy_slot_pool: Vec::new(),
             legacy_reg_pool: Vec::new(),
             dict_global_fallback: 0,
+            pp_vars: crate::preprocess::PpVars::default(),
         };
         crate::builtins::install(&mut vm);
         let g = vm.globals;
@@ -691,6 +694,21 @@ impl Vm {
         }))
     }
 
+    /// Compile `src` in this VM's script-engine context (`tTJS::Compile`),
+    /// sharing its persistent preprocessor variables with other scripts.
+    pub fn compile_source(&mut self, src: &str) -> Result<Program, crate::CompileError> {
+        crate::compiler::compile_pp(src, &mut self.pp_vars)
+    }
+
+    /// Compile an expression in this VM's script-engine context.
+    pub fn compile_expression_source(
+        &mut self,
+        src: &str,
+        result_needed: bool,
+    ) -> Result<Program, crate::CompileError> {
+        crate::compiler::compile_expression_pp(src, result_needed, &mut self.pp_vars)
+    }
+
     /// Compile and run `src` in the existing global context (TJS `eval` /
     /// `Scripts.exec` semantics).
     pub fn eval_source(&mut self, src: &str) -> Result<Value, TjsThrow> {
@@ -704,8 +722,9 @@ impl Vm {
         src: &str,
         this_obj: Option<ObjId>,
     ) -> Result<Value, TjsThrow> {
-        let program =
-            crate::compiler::compile(src).map_err(|e| TjsThrow::error(e.to_string()))?;
+        let program = self
+            .compile_source(src)
+            .map_err(|e| TjsThrow::error(e.to_string()))?;
         self.execute_program_with_this(program, this_obj)
     }
 
@@ -716,7 +735,7 @@ impl Vm {
         src: &str,
         this_obj: Option<ObjId>,
     ) -> Result<Value, TjsThrow> {
-        let program = match crate::compiler::compile_expression(src, true) {
+        let program = match self.compile_expression_source(src, true) {
             Ok(p) => p,
             Err(e) => return Err(TjsThrow::error(e.to_string())),
         };
@@ -5501,8 +5520,12 @@ impl Vm {
                 };
                 Ok(Value::string(out))
             }
-            "toUpperCase" => Ok(Value::string(s.to_uppercase())),
-            "toLowerCase" => Ok(Value::string(s.to_lowercase())),
+            // Reference TJS2 (Kirikiri) only case-folds ASCII A-Z / a-z; full-width
+            // Latin (e.g. Ａ) and other non-ASCII characters are left untouched.
+            // Scripts key lookup tables with toLowerCase() and look them up by the
+            // original full-width name (e.g. imagemulti.txt's ソフィーティアＡ).
+            "toUpperCase" => Ok(Value::string(s.to_ascii_uppercase())),
+            "toLowerCase" => Ok(Value::string(s.to_ascii_lowercase())),
             "trim" => Ok(Value::string(s.trim().to_string())),
             "sprintf" => {
                 let out = crate::format::tjs_sprintf(&s, args);

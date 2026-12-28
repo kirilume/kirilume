@@ -52,6 +52,9 @@ extern "C" {
     /// Whether a file exists in the worker's OPFS snapshot.
     #[wasm_bindgen(js_namespace = ["globalThis", "__krkr_opfs"], js_name = opfs_exists_file)]
     fn opfs_exists_file(path: &str) -> i32;
+    /// Names of the OPFS files directly inside `path`.
+    #[wasm_bindgen(js_namespace = ["globalThis", "__krkr_opfs"], js_name = opfs_list_dir)]
+    fn opfs_list_dir(path: &str) -> Vec<String>;
     /// Log a UTF-8 message through the JS host console.
     #[wasm_bindgen(js_namespace = ["globalThis", "__krkr_opfs"], js_name = opfs_log)]
     fn opfs_log(msg: &str);
@@ -232,6 +235,13 @@ impl Vfs for OpfsVfs {
             key: js_key,
             len: size as u64,
         }))
+    }
+
+    fn list_dir(&self, path: &Path) -> io::Result<Vec<String>> {
+        let key = opfs_key(&normalize_path(path));
+        let mut out = opfs_list_dir(&key);
+        out.sort();
+        Ok(out)
     }
 }
 
