@@ -484,9 +484,14 @@ impl<'a> Lexer<'a> {
                 .map_err(|_| self.err(format!("invalid real literal '{}'", text)))?;
             self.push(Tok::Real(v));
         } else {
-            let v: i64 = text
-                .parse()
-                .map_err(|_| self.err(format!("invalid integer literal '{}'", text)))?;
+            // Reference `TJSParseDecimalInteger` accumulates digits into a
+            // signed 64-bit integer, so literals past `i64::MAX` wrap modulo
+            // 2^64 instead of failing to compile (`9223372036854775808` is
+            // used by scripts as `0x8000000000000000` / `INT64_MIN`).
+            let mut v: i64 = 0;
+            for c in text.bytes() {
+                v = v.wrapping_mul(10).wrapping_add((c - b'0') as i64);
+            }
             self.push(Tok::Int(v));
         }
         Ok(())

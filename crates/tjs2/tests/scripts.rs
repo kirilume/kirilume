@@ -44,6 +44,20 @@ fn arithmetic_and_precedence() {
 }
 
 #[test]
+fn decimal_integer_literal_wraps_on_overflow() {
+    // Reference `TJSParseDecimalInteger` accumulates digits in a signed
+    // 64-bit integer, so literals past i64::MAX wrap modulo 2^64.
+    assert_eq!(eval_int("res = 9223372036854775808;"), i64::MIN);
+    assert_eq!(eval_int("res = 9223372036854775809;"), i64::MIN + 1);
+    assert_eq!(eval_int("res = 18446744073709551615;"), -1);
+    assert_eq!(eval_int("res = -9223372036854775808;"), i64::MIN);
+    assert_eq!(
+        eval_int("res = -9223372036854775808 | 117 << 24 | 117;"),
+        i64::MIN | (117i64 << 24) | 117
+    );
+}
+
+#[test]
 fn real_division_and_integer_division() {
     assert!(matches!(eval("res = 5 / 2;"), Value::Real(r) if r == 2.5));
     assert_eq!(eval_int("res = 5 \\ 2;"), 2);
