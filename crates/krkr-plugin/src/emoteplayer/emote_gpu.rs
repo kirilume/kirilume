@@ -6,15 +6,17 @@
 //! into the layer bitmap.
 
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use emote::file::EmoteFile;
 use emote::geometry::EmoteVertex;
 use emote::runtime::{
-    EmoteEngine, EmoteLimit, EmoteMaskPool, EmoteRenderHost, MASK_SLOT_COUNT, MASK_TARGET_BASE,
-    TARGET_MAIN,
+    EmoteEngine, EmoteLimit, EmoteRenderHost, MASK_SLOT_COUNT, MASK_TARGET_BASE, TARGET_MAIN,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use emote::runtime::EmoteMaskPool;
 use krkr_core::render::wgpu_ctx::{FrameTexture, WgpuHost, FRAME_FORMAT};
 
 const SHADER_WGSL: &str = r#"
