@@ -509,13 +509,10 @@ impl<'a> PluginContext<'a> {
     }
 
     pub fn register_global(&mut self, name: &str, value: Value) -> Result<(), TjsThrow> {
-        let g = self.vm.globals;
-        if self.vm.has_member(g, name)? {
-            return Err(TjsThrow::error(format!(
-                "Global {} already registered",
-                name
-            )));
-        }
+        // ncbind's PostRegistCallback registers globals with TJS_MEMBERENSURE,
+        // replacing any existing global of the same name (game patches often
+        // install script stubs such as `function getDirList(){}` before the
+        // real plugin module is linked).
         self.vm.put_global(name, value);
         self.resources.push(PluginResource::Global(name.to_string()));
         Ok(())

@@ -191,6 +191,10 @@ pub enum Op {
     JumpIfTrue(u32),
     Call(Argc),
     CallMethod(String, Argc),
+    /// Call a member name on the current `this` object with TJS2 this-proxy
+    /// (`VM_CALLD` on `ra[-2]`) semantics: a missing member on `this` falls
+    /// back to the global object.
+    CallThisMethod(String, Argc),
     /// Call a method looked up on the frame's `super` class with `this` bound
     /// to the current frame's receiver (`[name, args...] -> result`).
     CallSuperMethod(Argc),

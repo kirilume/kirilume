@@ -22,31 +22,16 @@
 //! * Locals are statically allocated frame slots (`Frame.locals`); a function
 //!   value only binds `this` (`ObjThis`), matching TJS2's closure model.
 
-pub mod arena;
-mod array;
-pub mod ast;
-mod binserde;
-pub mod builtins;
-pub mod bytecode;
-pub mod compiler;
-mod date;
-mod dictionary;
-pub mod error;
-mod exception;
-mod format;
-mod fxhash;
-pub mod lexer;
+mod classes;
+mod core;
+mod frontend;
+
+pub use classes::builtins;
+use classes::{array, date, dictionary, exception, math, regex, regexp};
+pub use core::{arena, bytecode, error, native, object, ops, value};
+use core::{binserde, format, fxhash, octpack};
+pub use frontend::{ast, compiler, lexer, parser, preprocess};
 pub mod legacy;
-mod math;
-pub mod native;
-pub mod object;
-mod octpack;
-pub mod ops;
-pub mod parser;
-pub mod preprocess;
-mod regex;
-mod regexp;
-pub mod value;
 pub mod vm;
 
 pub use arena::{Arena, ObjId};

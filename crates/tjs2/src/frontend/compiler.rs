@@ -1286,8 +1286,6 @@ impl Compiler {
         // statements, run base-first on each new instance) from the user
         // constructor body: `super.Base(...)` must not re-run Base's field
         // initialisers.
-        let (params, unnamed_rest, body) =
-            ctor_parts.unwrap_or((Vec::new(), false, Vec::new()));
         let extra_stmts: Vec<Stmt> = class_items
             .iter()
             .filter_map(|it| match it {
@@ -1357,56 +1355,66 @@ impl Compiler {
             nested_props: ictx.nested_props,
         }));
 
-        let mut cctx = FnCtx::new(true, false);
-        for p in &params {
-            cctx.add_local(&p.name);
-        }
-        let mut names = Vec::new();
-        collect_var_names(&body, &mut names);
-        for n in &names {
-            cctx.add_local(n);
-        }
-        let mut catches = Vec::new();
-        collect_catch_names(&body, &mut catches);
-        for n in &catches {
-            cctx.add_local(n);
-        }
-        if (params.len() as u32) > cctx.next_slot {
-            cctx.next_slot = params.len() as u32;
-        }
-
-        self.emit_param_defaults(&mut cctx, &params)?;
-        self.emit_hoisted(&mut cctx, &body)?;
-        for s in &body {
-            if !matches!(s, Stmt::FuncDecl { .. }) {
-                self.emit_stmt(&mut cctx, s)?;
+        // A class only defines a constructor member when the class body
+        // declares a function named after the class. Without one, `new`
+        // resolves the class-name member through the base classes like the
+        // reference CreateNew (e.g. `class BGM extends BGMORIGINAL {}` uses
+        // BGMORIGINAL's `BGM(owner)`).
+        let ctor_idx = if let Some((params, unnamed_rest, body)) = ctor_parts {
+            let mut cctx = FnCtx::new(true, false);
+            for p in &params {
+                cctx.add_local(&p.name);
             }
-        }
-        cctx.emit(Op::ConstVoid);
-        cctx.emit(Op::Return);
-        let param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
-        let collapse_param = params
-            .iter()
-            .position(|p| p.collapse)
-            .map(|i| i as u32);
-        let unnamed_rest_base = if unnamed_rest {
-            params.len() as u32
+            let mut names = Vec::new();
+            collect_var_names(&body, &mut names);
+            for n in &names {
+                cctx.add_local(n);
+            }
+            let mut catches = Vec::new();
+            collect_catch_names(&body, &mut catches);
+            for n in &catches {
+                cctx.add_local(n);
+            }
+            if (params.len() as u32) > cctx.next_slot {
+                cctx.next_slot = params.len() as u32;
+            }
+
+            self.emit_param_defaults(&mut cctx, &params)?;
+            self.emit_hoisted(&mut cctx, &body)?;
+            for s in &body {
+                if !matches!(s, Stmt::FuncDecl { .. }) {
+                    self.emit_stmt(&mut cctx, s)?;
+                }
+            }
+            cctx.emit(Op::ConstVoid);
+            cctx.emit(Op::Return);
+            let param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+            let collapse_param = params
+                .iter()
+                .position(|p| p.collapse)
+                .map(|i| i as u32);
+            let unnamed_rest_base = if unnamed_rest {
+                params.len() as u32
+            } else {
+                0
+            };
+            let idx = self.functions.len() as u32;
+            self.functions.push(Rc::new(FunctionProto {
+                name: name.to_string(),
+                params: param_names,
+                collapse_param,
+                unnamed_rest_base,
+                local_count: cctx.next_slot,
+                code: cctx.code,
+                handlers: cctx.handlers,
+                out_calls: cctx.out_calls,
+                nested_decls: cctx.nested_decls,
+                nested_props: cctx.nested_props,
+            }));
+            Some(idx)
         } else {
-            0
+            None
         };
-        let ctor_idx = self.functions.len() as u32;
-        self.functions.push(Rc::new(FunctionProto {
-            name: name.to_string(),
-            params: param_names,
-            collapse_param,
-            unnamed_rest_base,
-            local_count: cctx.next_slot,
-            code: cctx.code,
-            handlers: cctx.handlers,
-            out_calls: cctx.out_calls,
-            nested_decls: cctx.nested_decls,
-            nested_props: cctx.nested_props,
-        }));
 
         let base_init = if bases.is_empty() {
             None
@@ -1454,7 +1462,7 @@ impl Compiler {
             methods,
             properties,
             init: Some(init_idx),
-            ctor: Some(ctor_idx),
+            ctor: ctor_idx,
         });
         Ok(tpl_idx)
     }
@@ -1959,6 +1967,18 @@ impl Compiler {
                 Ok(())
             }
             Expr::Call { callee, args } => {
+                if let Expr::Ident(name) = callee.as_ref() {
+                    if ctx.slot(name).is_none() {
+                        // A non-local bare call is a direct method call on the
+                        // this-proxy in the reference VM (`T_THIS_PROXY . name`
+                        // with VM_CALLD), whose FuncCall falls back to the
+                        // global object when `this` has no such member.
+                        let argc = self.emit_call_args(ctx, args)?;
+                        let pc = ctx.emit(Op::CallThisMethod(name.clone(), argc.clone()));
+                        record_call_out_args(ctx, pc, args, &argc);
+                        return Ok(());
+                    }
+                }
                 if let Expr::WithMember(name) = callee.as_ref() {
                     self.emit_with_object(ctx)?;
                     let argc = self.emit_call_args(ctx, args)?;

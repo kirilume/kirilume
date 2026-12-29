@@ -1,0 +1,452 @@
+//! Value/member calls, constructors and instanceof helpers.
+
+use super::*;
+
+impl Vm {
+    // ---- calls / construction --------------------------------------------
+
+    pub fn call_value(
+        &mut self,
+        callee: Value,
+        this: Option<ObjId>,
+        args: Vec<Value>,
+    ) -> Result<Value, TjsThrow> {
+        Ok(self.call_value_out(callee, this, args)?.0)
+    }
+
+    pub(super) fn invoke_native_with_out(
+        &mut self,
+        f: NativeMethodFn,
+        this: ObjId,
+        args: &[Value],
+    ) -> Result<(Value, Vec<(usize, Value)>), TjsThrow> {
+        let saved = std::mem::take(&mut self.native_out_writes);
+        let r = f(self, this, args);
+        let writes = std::mem::take(&mut self.native_out_writes);
+        self.native_out_writes = saved;
+        Ok((r?, writes))
+    }
+
+    pub(crate) fn call_value_out(
+        &mut self,
+        callee: Value,
+        this: Option<ObjId>,
+        args: Vec<Value>,
+    ) -> Result<(Value, Vec<(usize, Value)>), TjsThrow> {
+        let id = match callee {
+            Value::Object(id) => id,
+            _ => return Err(TjsThrow::error("not a function")),
+        };
+        self.ensure_valid(id)?;
+        enum Target {
+            Stack(Rc<FunctionProto>, Option<ObjId>, Option<ObjId>),
+            Legacy(Rc<LegacyContext>, Option<ObjId>, Option<ObjId>),
+            Class(ClassData),
+            Native(NativeMethodFn, Option<ObjId>),
+        }
+        let target = match self.arena.get(id).map(|o| &o.data) {
+            Some(ObjectData::Closure(fo)) => match &fo.code {
+                FunctionCode::Stack(proto) => {
+                    Some(Target::Stack(proto.clone(), fo.this_obj, fo.super_class))
+                }
+                FunctionCode::Legacy(ctx) => {
+                    Some(Target::Legacy(ctx.clone(), fo.this_obj, fo.canonical))
+                }
+            },
+            Some(ObjectData::Class(cd)) => Some(Target::Class(cd.clone())),
+            Some(ObjectData::NativeFunction { func, this_obj }) => {
+                Some(Target::Native(*func, *this_obj))
+            }
+            _ => None,
+        };
+        match target {
+            Some(Target::Stack(proto, bound_this, super_class)) => {
+                let call_this = bound_this.or(this);
+                let r = self.invoke(&proto, call_this, super_class, args, Some(id))?;
+                Ok((r, Vec::new()))
+            }
+            Some(Target::Legacy(ctx, bound_this, canonical)) => {
+                let call_this = bound_this.or(this);
+                let self_obj = canonical.or(Some(id));
+                let r = match ctx.context_type {
+                    LegacyContextType::TopLevel => {
+                        let t = call_this.or(Some(self.globals));
+                        self.recycle_args(args);
+                        legacy::exec_legacy(self, ctx, t, Vec::new(), 0, self_obj)?
+                    }
+                    LegacyContextType::Function
+                    | LegacyContextType::ExprFunction
+                    | LegacyContextType::PropertyGetter
+                    | LegacyContextType::PropertySetter
+                    | LegacyContextType::Class => {
+                        legacy::exec_legacy(self, ctx, call_this, args, 0, self_obj)?
+                    }
+                    LegacyContextType::Property => {
+                        return Err(TjsThrow::error("not a function"))
+                    }
+                    LegacyContextType::SuperClassGetter => {
+                        self.recycle_args(args);
+                        Value::Void
+                    }
+                };
+                Ok((r, Vec::new()))
+            }
+            Some(Target::Class(cd)) => {
+                // Calling a class object as a plain function does not create a
+                // new instance: it initialises class members / native state on
+                // the current `this` (legacy class inheritance idiom
+                // `CHGTHIS base, this; CALL base`, and tTJSNativeClass::FuncCall
+                // with membername == NULL).
+                let this_id = cd.this_obj.or(this).unwrap_or(self.globals);
+                let class_id = cd.canonical.unwrap_or(id);
+                let real_cd = match self.arena.get(class_id).map(|o| &o.data) {
+                    Some(ObjectData::Class(c)) => c.clone(),
+                    _ => cd,
+                };
+                self.class_init_on_this(class_id, &real_cd, this_id)?;
+                self.recycle_args(args);
+                Ok((Value::Void, Vec::new()))
+            }
+            Some(Target::Native(func, bound)) => {
+                let call_this = bound.or(this).unwrap_or(self.globals);
+                let r = self.invoke_native_with_out(func, call_this, &args);
+                self.recycle_args(args);
+                r
+            }
+            None => {
+                if let Some(f) = self.find_class_ops(id, |o| o.call) {
+                    let r = f(self, id, this, args)?;
+                    return Ok((r, Vec::new()));
+                }
+                Err(TjsThrow::error("not a function"))
+            }
+        }
+    }
+
+    pub fn call_method(
+        &mut self,
+        receiver: Value,
+        name: &str,
+        args: Vec<Value>,
+    ) -> Result<Value, TjsThrow> {
+        Ok(self.call_method_out(receiver, name, args)?.0)
+    }
+
+    /// Invoke a resolved member slot with the receiver's effective `this`
+    /// (or an explicit `this_override` supplied by the this-proxy fallback).
+    pub(super) fn call_member_slot_out(
+        &mut self,
+        receiver: ObjId,
+        hit: MemberHit,
+        name: &str,
+        args: Vec<Value>,
+        this_override: Option<ObjId>,
+    ) -> Result<(Value, Vec<(usize, Value)>), TjsThrow> {
+        let default_this = this_override.unwrap_or_else(|| self.effective_class_this(receiver));
+        match hit.slot {
+            PropSlot::Data(v) => {
+                // A stored legacy property context acts like a callable
+                // property: invoke its getter and call the resulting value
+                // (TJSTryFuncCallViaPropGet).
+                if let Some((pctx, pthis)) = legacy::legacy_property_getter_info(self, &v) {
+                    let prop_this = pthis.unwrap_or(default_this);
+                    let f = legacy::call_legacy_property_get(self, &pctx, prop_this)?;
+                    return self.call_value_out(f, Some(prop_this), args);
+                }
+                if let Value::Object(pid) = &v {
+                    if self.is_property_object(*pid) {
+                        let prop_this = self.property_object_this(*pid).unwrap_or(default_this);
+                        let f = self.property_object_get(*pid, prop_this)?;
+                        return self.call_value_out(f, Some(prop_this), args);
+                    }
+                }
+                // A class object's member closures are unbound, so calling
+                // e.g. `global.Base.Base(...)` uses the caller's `this`
+                // (multiple-inheritance base constructor pattern).
+                self.call_value_out(v, Some(default_this), args)
+            }
+            PropSlot::Accessor { get, .. } => match get {
+                Some(_) => {
+                    let v = self.call_getter(default_this, get)?;
+                    self.call_value_out(v, Some(default_this), args)
+                }
+                None => Err(TjsThrow::error(format!(
+                    "property '{}' is not callable",
+                    name
+                ))),
+            },
+            PropSlot::NativeMethod(def) => match def.kind {
+                NativeMemberKind::Method(f) => {
+                    let r = self.invoke_native_with_out(f, default_this, &args);
+                    self.recycle_args(args);
+                    r
+                }
+                NativeMemberKind::Property { .. } => Err(TjsThrow::error(format!(
+                    "property '{}' is not callable",
+                    name
+                ))),
+            },
+            PropSlot::NativeCtor(def) => {
+                let f = def.construct.ok_or_else(|| {
+                    TjsThrow::error(format!(
+                        "native class '{}' has no constructor",
+                        def.name
+                    ))
+                })?;
+                let r = self.invoke_native_with_out(f, default_this, &args);
+                self.recycle_args(args);
+                r
+            }
+        }
+    }
+
+    /// Direct call on the TJS2 this-proxy (`VM_CALLD` with the `-2` proxy
+    /// register): look up the member on `this` first, and if the lookup
+    /// misses — a Dictionary context object's `FuncCall` reports
+    /// MEMBERNOTFOUND even though its `PropGet` returns void — retry on the
+    /// global object, invoking the function with `this` still bound as the
+    /// receiver (`tTJSObjectProxy::FuncCall`).
+    pub(crate) fn call_this_method_out(
+        &mut self,
+        this_id: ObjId,
+        name: &str,
+        args: Vec<Value>,
+    ) -> Result<(Value, Vec<(usize, Value)>), TjsThrow> {
+        let globals = self.globals;
+        self.ensure_valid(this_id)?;
+        if let Some(hit) = self.resolve_member(this_id, name)? {
+            return self.call_member_slot_out(this_id, hit, name, args, None);
+        }
+        if self.call_missing.contains(&this_id) && !self.missing_busy.contains(&this_id) {
+            let missing_val = self.get_prop_value(&Value::Object(this_id), name)?;
+            if !missing_val.is_void() {
+                return self.call_value_out(missing_val, Some(this_id), args);
+            }
+        }
+        if this_id != globals {
+            if let Some(hit) = self.resolve_member(globals, name)? {
+                return self.call_member_slot_out(globals, hit, name, args, Some(this_id));
+            }
+            if self.call_missing.contains(&globals) && !self.missing_busy.contains(&globals) {
+                let missing_val = self.get_prop_value(&Value::Object(globals), name)?;
+                if !missing_val.is_void() {
+                    return self.call_value_out(missing_val, Some(this_id), args);
+                }
+            }
+        }
+        Err(TjsThrow::error(format!(
+            "Member \"{}\" does not exist",
+            name
+        )))
+    }
+
+    pub(crate) fn call_method_out(
+        &mut self,
+        receiver: Value,
+        name: &str,
+        args: Vec<Value>,
+    ) -> Result<(Value, Vec<(usize, Value)>), TjsThrow> {
+        match &receiver {
+            Value::Object(id) => {
+                let id = *id;
+                self.ensure_valid(id)?;
+                if let Some(hit) = self.resolve_member(id, name)? {
+                    return self.call_member_slot_out(id, hit, name, args, None);
+                }
+                if self.call_missing.contains(&id) && !self.missing_busy.contains(&id) {
+                    let missing_val = self.get_prop_value(&Value::Object(id), name)?;
+                    if !missing_val.is_void() {
+                        return self.call_value_out(missing_val, Some(id), args);
+                    }
+                }
+                Err(TjsThrow::error(format!(
+                    "property '{}' not found or not callable",
+                    name
+                )))
+            }
+            Value::String(s) => {
+                let r = self.string_method(s.clone(), name, &args)?;
+                self.recycle_args(args);
+                Ok((r, Vec::new()))
+            }
+            Value::Integer(_) | Value::Real(_) => {
+                let r = self.number_method(name, &receiver, args)?;
+                Ok((r, Vec::new()))
+            }
+            Value::Octet(b) => {
+                let r = self.octet_method(b.clone(), name, args)?;
+                Ok((r, Vec::new()))
+            }
+            _ => Err(TjsThrow::error(format!(
+                "cannot call method '{}' on this value",
+                name
+            ))),
+        }
+    }
+
+    pub(super) fn octet_method(
+        &mut self,
+        bytes: Rc<[u8]>,
+        name: &str,
+        args: Vec<Value>,
+    ) -> Result<Value, TjsThrow> {
+        if name == "unpack" {
+            if args.is_empty() {
+                return Err(TjsThrow::error("unpack requires a template string"));
+            }
+            let Value::String(template) = &args[0] else {
+                return Err(TjsThrow::error("unpack template must be a string"));
+            };
+            let items = crate::octpack::octet_unpack(template, &bytes)?;
+            let id = crate::array::new_array_object(self, items);
+            return Ok(Value::Object(id));
+        }
+        Err(TjsThrow::error(format!("member '{}' not found", name)))
+    }
+
+    pub(super) fn call_super_method_out(
+        &mut self,
+        sup: ObjId,
+        this: ObjId,
+        name: &str,
+        args: Vec<Value>,
+    ) -> Result<(Value, Vec<(usize, Value)>), TjsThrow> {
+        let hit_opt = self.resolve_member(sup, name)?;
+        let hit = hit_opt
+            .ok_or_else(|| TjsThrow::error(format!("super member '{}' not found", name)))?;
+        match hit.slot {
+            PropSlot::Data(v) => self.call_value_out(v, Some(this), args),
+            PropSlot::Accessor { get, .. } => match get {
+                Some(_) => {
+                    let v = self.call_getter(this, get)?;
+                    self.call_value_out(v, Some(this), args)
+                }
+                None => Err(TjsThrow::error(format!(
+                    "property '{}' is not callable",
+                    name
+                ))),
+            },
+            PropSlot::NativeMethod(def) => match def.kind {
+                NativeMemberKind::Method(f) => self.invoke_native_with_out(f, this, &args),
+                NativeMemberKind::Property { .. } => Err(TjsThrow::error(format!(
+                    "property '{}' is not callable",
+                    name
+                ))),
+            },
+            PropSlot::NativeCtor(def) => {
+                let f = def
+                    .construct
+                    .ok_or_else(|| TjsThrow::error("native class has no constructor"))?;
+                self.invoke_native_with_out(f, this, &args)
+            }
+        }
+    }
+
+    // ---- instanceof -------------------------------------------------------
+
+    pub(super) fn instanceof_value(&self, value: &Value, rhs: &Value) -> Result<Value, TjsThrow> {
+        let name = match rhs {
+            Value::String(s) => s.to_string(),
+            Value::Object(id) => match self.arena.get(*id).map(|o| &o.data) {
+                Some(ObjectData::Class(cd)) => cd.name.clone(),
+                _ => ops::to_string(rhs),
+            },
+            _ => ops::to_string(rhs),
+        };
+        Ok(Value::Integer(
+            if self.is_instance_named(value, &name) { 1 } else { 0 },
+        ))
+    }
+
+    pub(super) fn is_instance_named(&self, value: &Value, name: &str) -> bool {
+        if matches!(value, Value::Void) {
+            return false;
+        }
+        if name == "Object" {
+            return true;
+        }
+        match value {
+            Value::Integer(_) | Value::Real(_) => name == "Number",
+            Value::String(_) => name == "String",
+            Value::Object(id) => {
+                let Some(o) = self.arena.get(*id) else {
+                    return false;
+                };
+                if o.class_names.iter().any(|n| n == name) {
+                    return true;
+                }
+                match &o.data {
+                    ObjectData::Closure(fo) => match &fo.code {
+                        FunctionCode::Stack(_) => name == "Function",
+                        FunctionCode::Legacy(ctx) => match ctx.context_type {
+                            LegacyContextType::Function | LegacyContextType::ExprFunction => {
+                                name == "Function"
+                            }
+                            LegacyContextType::Property => name == "Property",
+                            LegacyContextType::Class => name == "Class",
+                            _ => false,
+                        },
+                    },
+                    ObjectData::NativeFunction { .. } => name == "Function",
+                    ObjectData::Class(_) => {
+                        name == "Class" || self.class_chain_has_name(*id, name)
+                    }
+                    ObjectData::Native(store) => {
+                        if store.components.iter().any(|c| c.class.name == name) {
+                            return true;
+                        }
+                        match o.meta {
+                            Some(meta) => self.class_chain_has_name(meta, name),
+                            None => false,
+                        }
+                    }
+                    ObjectData::None => match o.meta {
+                        Some(meta) => self.class_chain_has_name(meta, name),
+                        None => false,
+                    },
+                }
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn instanceof_named(&self, value: &Value, name: &str) -> bool {
+        self.is_instance_named(value, name)
+    }
+
+    pub(crate) fn is_dictionary_object(&self, id: ObjId) -> bool {
+        match self.arena.get(id).map(|o| &o.data) {
+            Some(ObjectData::Native(store)) => store
+                .components
+                .iter()
+                .any(|c| c.class.name == "Dictionary"),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_legacy_proxy(&self, id: ObjId) -> bool {
+        self.legacy_proxy == Some(id)
+    }
+
+    pub(crate) fn legacy_in_class_init(&self, id: ObjId) -> bool {
+        self.legacy_class_init_insts.contains(&id)
+    }
+
+    /// Resolve only an object's own property (no meta/base/super chain).
+    pub(crate) fn resolve_own_member(&mut self, start: ObjId, name: &str) -> Option<MemberHit> {
+        let o = self.arena.get(start)?;
+        let slot = o.props.get(name)?.clone();
+        let from_class = matches!(o.data, ObjectData::Class(_))
+            || self.is_legacy_class_ctx_data(&o.data);
+        Some(MemberHit { slot, from_class })
+    }
+
+    pub(crate) fn legacy_proxy(&mut self) -> ObjId {
+        if let Some(id) = self.legacy_proxy {
+            return id;
+        }
+        let id = self.alloc_obj(ScriptObject::plain());
+        self.legacy_proxy = Some(id);
+        id
+    }
+}

@@ -1792,3 +1792,60 @@ fn preprocessor_vars_are_per_vm() {
     .expect("vm2 script");
     assert!(matches!(vm2.get_global("a"), Value::Integer(0)));
 }
+
+#[test]
+fn this_proxy_call_falls_back_to_global_from_dictionary_context() {
+    // Reference tTJSObjectProxy::FuncCall: a direct call of a bare identifier
+    // first looks up the member on `this`; Dictionary::FuncCall reports
+    // MEMBERNOTFOUND for missing members, so the call falls back to the
+    // global object while keeping the context object as `this`.
+    assert_eq!(
+        eval_str(
+            "function f(x) { return \"v\" + x; }\n\
+             var ctx = %[id: 7];\n\
+             var g = function () { return f(id); } incontextof ctx;\n\
+             res = g();"
+        ),
+        "v7"
+    );
+    // A bare read still goes through Dictionary::PropGet, which yields void
+    // for missing members and does not fall back to global.
+    assert_eq!(
+        eval_str(
+            "function f() { return 1; }\n\
+             var ctx = %[];\n\
+             var g = function () { return typeof f; } incontextof ctx;\n\
+             res = g();"
+        ),
+        "void"
+    );
+}
+
+#[test]
+fn class_without_own_constructor_resolves_base_class_name_member() {
+    // Reference CreateNew calls FuncCall(0, ClassName, ...) on the class
+    // context. A derived class with no constructor of its own has no
+    // class-name member, so lookup continues into the base classes and can
+    // find a base method whose name matches the derived class name
+    // (e.g. `class BGM extends BGMORIGINAL` uses BGMORIGINAL's `BGM(owner)`).
+    assert_eq!(
+        eval_int(
+            "class Base { var x = 0; function Derived(v) { x = v; } }\n\
+             class Derived extends Base {}\n\
+             var d = new Derived(42);\n\
+             res = d.x;"
+        ),
+        42
+    );
+    // A constructor named after the base class is not a constructor of a
+    // differently named derived class.
+    assert_eq!(
+        eval_int(
+            "class Base2 { var x = 0; function Base2() { x = 1; } }\n\
+             class Derived2 extends Base2 {}\n\
+             var d = new Derived2();\n\
+             res = d.x;"
+        ),
+        0
+    );
+}
