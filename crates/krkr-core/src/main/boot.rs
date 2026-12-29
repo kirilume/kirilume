@@ -87,7 +87,9 @@ pub(crate) fn silent_env() -> bool {
     env_flag("KRKR_RS_SILENT").unwrap_or(false)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+// Only the standalone winit host (`main::app`, excluded on iOS) calls this;
+// keep the cfg in sync so iOS does not warn about dead code.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 pub(crate) fn boot_vm(data_path: &Path, silent: bool) -> Result<(Vm, HostHandle), String> {
     boot_vm_with_vfs(data_path, silent, None, None)
 }
