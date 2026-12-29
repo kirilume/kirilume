@@ -1729,15 +1729,11 @@ fn node_progress(
         n.width = lim.width;
         n.height = lim.height;
     } else if node_meta.is_parameterized {
-        if arena.motions[mi].parent_node.is_some() {
-            let new_tick = motion_get_tick_by_idx(arena, engine, mi, node_meta.parameter_index);
-            if new_tick >= 0.0 {
-                check_draw_status(arena, engine, nid, new_tick, incoming, lim, krkr);
-                arena.nodes[nid].curr_tick = new_tick;
-                curr_tick = new_tick;
-            } else {
-                arena.nodes[nid].is_need_draw = false;
-            }
+        let new_tick = motion_get_tick_by_idx(arena, engine, mi, node_meta.parameter_index);
+        if new_tick >= 0.0 {
+            check_draw_status(arena, engine, nid, new_tick, incoming, lim, krkr);
+            arena.nodes[nid].curr_tick = new_tick;
+            curr_tick = new_tick;
         } else {
             arena.nodes[nid].is_need_draw = false;
         }
@@ -1750,10 +1746,7 @@ fn node_progress(
     // stencil scope resolution
     let inherited = incoming.last().and_then(|m| m.stencil);
     let mut active_stencil = inherited;
-    if node_meta.r#type == 12
-        && !node_meta.stencil_mask_layers.is_empty()
-        && arena.motions[mi].parent_node.is_some()
-    {
+    if node_meta.r#type == 12 && !node_meta.stencil_mask_layers.is_empty() {
         let mut mask_layers = Vec::new();
         for name in &node_meta.stencil_mask_layers {
             let midx = {
@@ -1966,7 +1959,6 @@ fn node_progress(
         && is_shape
         && frame_opt.is_some()
         && !node_meta.removed
-        && arena.motions[mi].parent_node.is_some()
         && !render_method.is_empty()
     {
         let frame = frame_opt.as_ref().unwrap();
@@ -2126,7 +2118,7 @@ fn node_progress(
         arena.nodes[nid].current_sub_inst = Some(sub_id);
         let mut sub_tick: f64 = (if krkr { tick } else { curr_tick }) as f64
             + arena.nodes[nid].curr_time_offset as f64;
-        if engine.motion_file_timing && arena.motions[mi].parent_node.is_some() {
+        if engine.motion_file_timing {
             if let Some(frame) = frame_opt.as_ref() {
                 let key = mix_clock_key(
                     mix_clock_key(

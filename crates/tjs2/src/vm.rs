@@ -3632,7 +3632,12 @@ impl Vm {
                     .super_class
                     .ok_or_else(|| TjsThrow::error("cannot use 'super' outside a class"))?;
                 let v = match self.resolve_member(sup, &name)? {
-                    Some(hit) => self.member_get(this_id, hit)?,
+                    // Resolve through the super class object so class members
+                    // stay unbound (ObjThis == NULL): `var c = super[name]; c(...)`
+                    // must invoke on the caller's `this`, not capture the
+                    // instance that performed the lookup (KAG's BaseConductor
+                    // caches `super[clsnames[pos]]` as SuperConstructor).
+                    Some(hit) => self.member_get(sup, hit)?,
                     // Plain instance fields live on the receiver, not on the
                     // class object; fall back to the receiver for `super.field`.
                     None => self.get_prop_value(&Value::Object(this_id), &name)?,
@@ -5345,13 +5350,14 @@ impl Vm {
         });
         let mut base_visited = Vec::new();
         self.ensure_stack_class_bases(class_id, inst, &mut base_visited)?;
-        let (own_fields, own_native, own_bases, ctor) =
+        let (own_fields, own_native, own_bases, ctor, class_name) =
             match self.arena.get(class_id).map(|o| &o.data) {
                 Some(ObjectData::Class(cd)) => (
                     cd.fields.clone(),
                     cd.native,
                     cd.bases.clone(),
                     cd.ctor.clone(),
+                    cd.name.clone(),
                 ),
                 _ => return Err(TjsThrow::error("not a constructor")),
             };
@@ -5410,6 +5416,20 @@ impl Vm {
             self.init_legacy_bases_on_this(&own_bases, inst, &mut visited_bases)?;
         }
         self.init_stack_class_chain(class_id, inst)?;
+        // The constructor member named after the class can be replaced at
+        // runtime (e.g. PreRenderFontEx wraps KAGLayer.KAGLayer); honour the
+        // current member rather than the definition-time closure.
+        let ctor_prop = self
+            .arena
+            .get(class_id)
+            .and_then(|o| o.props.get(&class_name).cloned());
+        if let Some(PropSlot::Data(Value::Object(ctor_id))) = ctor_prop {
+            let (r, _) = self.call_value_out(Value::Object(ctor_id), Some(inst), args)?;
+            if let Value::Object(rid) = r {
+                return Ok(Value::Object(rid));
+            }
+            return Ok(Value::Object(inst));
+        }
         if let Some(fo) = ctor {
             if let FunctionCode::Stack(proto) = fo.code {
                 let r = self.invoke(&proto, Some(inst), fo.super_class, args, None)?;

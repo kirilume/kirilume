@@ -1418,6 +1418,61 @@ fn super_dynamic_index_access() {
 }
 
 #[test]
+fn super_dynamic_member_lookup_stays_unbound() {
+    // Reading a member through "super[...]" yields an unbound function
+    // (ObjThis == NULL), so calling it later uses the caller's "this".
+    // KAG's BaseConductor caches "super[clsnames[pos]]" as a constructor.
+    assert_eq!(
+        eval_str(
+            r#"class Base {
+  var v = 0;
+  function Base(x) { v = x; }
+}
+class Sub extends Base {
+  function Sub(x) {
+    var names = ["Base"];
+    var ctor;
+    if (typeof super[names[0]] == "Object") ctor = super[names[0]];
+    ctor(x);
+  }
+}
+var a = new Sub(1);
+var b = new Sub(2);
+res = a.v + ":" + b.v;"#
+        ),
+        "1:2"
+    );
+}
+#[test]
+fn new_honours_replaced_class_constructor() {
+    // PreRenderFontEx swaps global.KAGLayer.KAGLayer with a wrapper function;
+    // "new KAGLayer(...)" must invoke the replaced constructor member.
+    assert_eq!(
+        eval_str(
+            r#"class Base {
+  var v = 0;
+  function Base(x) { this.v = x; }
+}
+class PreRender {
+  function PreRender(inst) { this.inst = inst; }
+}
+with (PreRender) {
+  .KAGLayerConstructor = function(x) {
+    with (PreRender) {
+      .KAGLayerConstructor(x);
+    }
+    this._pre = new PreRender(this);
+  };
+  .KAGLayerConstructor <-> global.Base.Base;
+}
+var a = new Base(7);
+res = a.v + ":" + ((a._pre !== void && a._pre.inst == a) ? "1" : "0");"#
+        ),
+        "7:1"
+    );
+}
+
+#[test]
 fn switch_uses_normal_comparison() {
     assert_eq!(
         eval_str(

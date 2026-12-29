@@ -591,6 +591,13 @@ struct PlayerState {
     aff_trans: Matrix4,
     target_trans: Matrix4,
     soft_canvas: Vec<u8>,
+    // Last prepared pose snapshot for contains/hitTest/getLayerGetter
+    // (reference EmotePlayer::_hitFrame / _getterPreparedMotion).
+    hit_input_to_clip: Matrix4,
+    hit_width: f32,
+    hit_height: f32,
+    hit_ready: bool,
+    getter_prepared_motion: Option<(u64, usize)>,
 }
 
 impl PlayerState {
@@ -637,6 +644,11 @@ impl PlayerState {
             aff_trans: Matrix4::identity(),
             target_trans: Matrix4::identity(),
             soft_canvas: Vec::new(),
+            hit_input_to_clip: Matrix4::identity(),
+            hit_width: 0.0,
+            hit_height: 0.0,
+            hit_ready: false,
+            getter_prepared_motion: None,
         }
     }
 }
@@ -679,6 +691,26 @@ fn update_trans_mat(st: &mut PlayerState) {
     st.render_method.originY = st.limit.origin_y;
     st.render_method.width = st.limit.width;
     st.render_method.height = st.limit.height;
+}
+
+fn record_hit_frame(st: &mut PlayerState) {
+    st.hit_input_to_clip = st.render_method.attachMat;
+    st.hit_width = if st.limit.view_w > 0.0 {
+        st.limit.view_w
+    } else {
+        st.limit.width
+    };
+    st.hit_height = if st.limit.view_h > 0.0 {
+        st.limit.view_h
+    } else {
+        st.limit.height
+    };
+    st.hit_ready = true;
+    st.getter_prepared_motion = st
+        .engine
+        .main_motion
+        .as_ref()
+        .map(|(f, i)| (f.uid(), *i));
 }
 
 fn reset_draw_area(st: &mut PlayerState, width: i64, height: i64) {
@@ -1010,7 +1042,13 @@ fn pl_clear(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow>
             h.borrow_mut().need_render = true;
         }
     }
-    let _ = this;
+    if let Ok(st) = vm.native_state_mut::<PlayerState>(this) {
+        st.hit_input_to_clip = Matrix4::identity();
+        st.hit_width = 0.0;
+        st.hit_height = 0.0;
+        st.hit_ready = false;
+        st.getter_prepared_motion = None;
+    }
     Ok(Value::Void)
 }
 
@@ -1478,6 +1516,7 @@ fn draw_to_adaptor(vm: &mut Vm, this: ObjId, ad_id: ObjId) -> Result<Value, TjsT
             0.0
         };
         st.engine.progress(tick as f32, &methods, st.limit);
+        record_hit_frame(&mut st);
         (st.width, st.height)
     };
     let need = (w as usize)
@@ -1538,6 +1577,7 @@ fn draw_to_layer(vm: &mut Vm, this: ObjId, layer_id: ObjId) -> Result<Value, Tjs
             0.0
         };
         st.engine.progress(tick as f32, &methods, st.limit);
+        record_hit_frame(&mut st);
         (st.width, st.height, st.is_self_clear)
     };
     let mut canvas = {
@@ -1689,6 +1729,11 @@ fn pl_assign(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow
     dst.use_d3d = snap.use_d3d;
     dst.pipo = snap.pipo;
     dst.engine.restore_controls(&snap.control);
+    dst.hit_input_to_clip = Matrix4::identity();
+    dst.hit_width = 0.0;
+    dst.hit_height = 0.0;
+    dst.hit_ready = false;
+    dst.getter_prepared_motion = None;
     update_trans_mat(&mut dst);
     Ok(Value::Void)
 }
@@ -1835,27 +1880,53 @@ fn pl_stop_wind(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsT
     Ok(Value::Void)
 }
 
-fn hit_test_impl(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
-    let (label, x, y) = if args.len() >= 3 {
-        (Some(arg_str(args, 0)), arg_f64(args, 1), arg_f64(args, 2))
-    } else if args.len() == 2 {
-        (None, arg_f64(args, 0), arg_f64(args, 1))
+fn emote_hit_point(st: &PlayerState, x: f32, y: f32, local: bool) -> Option<(f32, f32)> {
+    if !st.hit_ready || st.hit_width <= 0.0 || st.hit_height <= 0.0 {
+        return None;
+    }
+    let (nx, ny) = if local {
+        let clip = st
+            .hit_input_to_clip
+            .mul_vec4(&Vector4 { x, y, z: 0.0, w: 1.0 });
+        (clip.x, -clip.y)
     } else {
+        (x * 2.0 / st.hit_width - 1.0, y * 2.0 / st.hit_height - 1.0)
+    };
+    if !nx.is_finite() || !ny.is_finite() || nx < -1.0 || nx >= 1.0 || ny < -1.0 || ny >= 1.0 {
+        return None;
+    }
+    Some((nx, ny))
+}
+
+fn emote_player_hit_impl(
+    vm: &mut Vm,
+    this: ObjId,
+    args: &[Value],
+    is_contains: bool,
+) -> Result<Value, TjsThrow> {
+    if args.len() != 2 && args.len() != 3 {
         return Err(TjsThrow::error("bad parameter count"));
+    }
+    let (label, x, y) = if args.len() == 3 {
+        (Some(arg_str(args, 0)), arg_f64(args, 1), arg_f64(args, 2))
+    } else {
+        (None, arg_f64(args, 0), arg_f64(args, 1))
     };
     let st = vm.native_state::<PlayerState>(this)?;
-    let hit = st
-        .engine
-        .hit_contains(0, x as f32, y as f32, label.as_deref());
-    Ok(Value::Integer(if hit { 1 } else { 0 }))
+    let local = is_contains && label.is_some();
+    let hit = match emote_hit_point(&st, x as f32, y as f32, local) {
+        Some((nx, ny)) => st.engine.pose_contains_path(&[], nx, ny, label.as_deref()),
+        None => false,
+    };
+    Ok(Value::bool(hit))
 }
 
 fn pl_contains(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
-    hit_test_impl(vm, this, args)
+    emote_player_hit_impl(vm, this, args, true)
 }
 
 fn pl_hit_test(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
-    hit_test_impl(vm, this, args)
+    emote_player_hit_impl(vm, this, args, false)
 }
 
 fn pl_skip(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
@@ -2072,12 +2143,278 @@ fn pl_get_command_list(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Valu
     Ok(tjs2::new_array(vm, vec![Value::Integer(pipo as i64)]))
 }
 
-fn pl_get_layer_getter(vm: &mut Vm, _this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
-    Ok(tjs2::new_dictionary(vm))
+#[derive(Default)]
+struct MotionObjState {
+    player: Option<ObjId>,
+    path: Vec<String>,
+    is_shape: bool,
+    shape: String,
 }
 
-fn pl_get_layer_motion(_vm: &mut Vm, _this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
+impl tjs2::NativeState for MotionObjState {
+    fn gc_children(&self, out: &mut Vec<ObjId>) {
+        if let Some(id) = self.player {
+            out.push(id);
+        }
+    }
+}
+
+fn new_motion_obj(
+    vm: &mut Vm,
+    player: ObjId,
+    path: Vec<String>,
+    is_shape: bool,
+    shape: String,
+) -> Result<ObjId, TjsThrow> {
+    vm.new_native_instance(
+        &MOTION_OBJ_CLASS,
+        Box::new(MotionObjState {
+            player: Some(player),
+            path,
+            is_shape,
+            shape,
+        }),
+    )
+}
+
+fn make_layer_getter(
+    vm: &mut Vm,
+    player: ObjId,
+    base_path: &[String],
+    name: &str,
+) -> Result<Value, TjsThrow> {
+    let (sub_path, shape_area) = {
+        let st = vm.native_state::<PlayerState>(player)?;
+        let sub = st.engine.pose_find_descendant(base_path, name);
+        let area = if sub.is_none() {
+            st.engine.pose_find_shape(base_path, name).map(|(_, a)| a)
+        } else {
+            None
+        };
+        (sub, area)
+    };
+    let dict = tjs2::new_dictionary(vm);
+    if let Some(path) = sub_path {
+        let obj = new_motion_obj(vm, player, path, false, String::new())?;
+        let val = Value::Object(obj);
+        let _ = vm.set_prop_value(&dict, "motion", val.clone());
+        let _ = vm.set_prop_value(&dict, "shape", val);
+    } else if let Some(area) = shape_area {
+        let obj = new_motion_obj(vm, player, base_path.to_vec(), true, name.to_string())?;
+        let obj_val = Value::Object(obj);
+        let _ = vm.set_prop_value(&obj_val, "l", Value::Real(area.left as f64));
+        let _ = vm.set_prop_value(&obj_val, "t", Value::Real(area.top as f64));
+        let _ = vm.set_prop_value(&obj_val, "w", Value::Real(area.width as f64));
+        let _ = vm.set_prop_value(&obj_val, "h", Value::Real(area.height as f64));
+        let _ = vm.set_prop_value(
+            &obj_val,
+            "shapeType",
+            Value::Integer(area.shape_type as i64),
+        );
+        let _ = vm.set_prop_value(&dict, "shape", obj_val);
+    }
+    Ok(dict)
+}
+
+fn ensure_pose_for_layer_getter(st: &mut PlayerState, name: &str) {
+    let main_key = st
+        .engine
+        .main_motion
+        .as_ref()
+        .map(|(f, i)| (f.uid(), *i));
+    let missing = !st.hit_ready
+        || !st.engine.has_pose_root()
+        || (st.engine.pose_find_descendant(&[], name).is_none()
+            && st.engine.pose_find_shape(&[], name).is_none());
+    if !missing || main_key.is_none() || st.getter_prepared_motion == main_key {
+        return;
+    }
+    if st.limit.width <= 0.0 || st.limit.height <= 0.0 {
+        let (sw, sh) = match &st.engine.main_file {
+            Some(model) => {
+                let sw = if model.screen_width > 0 {
+                    model.screen_width as f32
+                } else if st.curr_coord_x > 0.0 {
+                    (st.curr_coord_x * 2.0) as f32
+                } else {
+                    1280.0
+                };
+                let sh = if model.screen_height > 0 {
+                    model.screen_height as f32
+                } else if st.curr_coord_y > 0.0 {
+                    (st.curr_coord_y * 2.0) as f32
+                } else {
+                    720.0
+                };
+                (sw, sh)
+            }
+            None => (1280.0, 720.0),
+        };
+        st.limit.origin_x = 0.0;
+        st.limit.origin_y = 0.0;
+        st.limit.width = sw;
+        st.limit.height = sh;
+        st.limit.view_w = 0.0;
+        st.limit.view_h = 0.0;
+        st.limit.z_max = (st.engine.get_z_max() * 2.0).max(30.0);
+    }
+    update_trans_mat(st);
+    let Some(model) = st.engine.main_file.clone() else {
+        return;
+    };
+    let mut methods = vec![st.render_method.clone()];
+    if model.is_mirror {
+        methods[0].attachMat = emote_scale(&methods[0].attachMat, -1.0, 1.0, 1.0);
+    }
+    let tick = if model.variable_names.is_empty() {
+        st.clock_passed
+    } else {
+        0.0
+    };
+    st.engine.progress(tick as f32, &methods, st.limit);
+    record_hit_frame(st);
+}
+
+fn pl_get_layer_getter(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
+    if args.is_empty() {
+        return Err(TjsThrow::error("bad parameter count"));
+    }
+    let name = arg_str(args, 0);
+    {
+        let mut st = vm.native_state_mut::<PlayerState>(this)?;
+        ensure_pose_for_layer_getter(&mut st, &name);
+    }
+    make_layer_getter(vm, this, &[], &name)
+}
+
+fn pl_get_layer_motion(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
+    if args.is_empty() {
+        return Err(TjsThrow::error("bad parameter count"));
+    }
+    let getter = pl_get_layer_getter(vm, this, args)?;
+    Ok(vm.get_prop_value(&getter, "motion")?)
+}
+
+fn mo_hit_impl(
+    vm: &mut Vm,
+    this: ObjId,
+    args: &[Value],
+    is_contains: bool,
+) -> Result<Value, TjsThrow> {
+    if args.len() != 2 && args.len() != 3 {
+        return Err(TjsThrow::error("bad parameter count"));
+    }
+    let (label_arg, x, y) = if args.len() == 3 {
+        (Some(arg_str(args, 0)), arg_f64(args, 1), arg_f64(args, 2))
+    } else {
+        (None, arg_f64(args, 0), arg_f64(args, 1))
+    };
+    let (player, path, is_shape, shape) = {
+        let s = vm.native_state::<MotionObjState>(this)?;
+        (s.player, s.path.clone(), s.is_shape, s.shape.clone())
+    };
+    let Some(player_id) = player else {
+        return Ok(Value::bool(false));
+    };
+    let Ok(st) = vm.native_state::<PlayerState>(player_id) else {
+        return Ok(Value::bool(false));
+    };
+    let local = is_contains && label_arg.is_some();
+    let Some((nx, ny)) = emote_hit_point(&st, x as f32, y as f32, local) else {
+        return Ok(Value::bool(false));
+    };
+    let label = if is_shape {
+        Some(shape.as_str())
+    } else {
+        label_arg.as_deref()
+    };
+    let hit = st.engine.pose_contains_path(&path, nx, ny, label);
+    Ok(Value::bool(hit))
+}
+
+fn mo_contains(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
+    mo_hit_impl(vm, this, args, true)
+}
+
+fn mo_hit_test(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
+    mo_hit_impl(vm, this, args, false)
+}
+
+fn mo_get_layer_getter(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
+    if args.is_empty() {
+        return Err(TjsThrow::error("bad parameter count"));
+    }
+    let name = arg_str(args, 0);
+    let (player, path) = {
+        let s = vm.native_state::<MotionObjState>(this)?;
+        (s.player, s.path.clone())
+    };
+    let Some(player_id) = player else {
+        return Ok(tjs2::new_dictionary(vm));
+    };
+    if vm.native_state::<PlayerState>(player_id).is_err() {
+        return Ok(tjs2::new_dictionary(vm));
+    }
+    make_layer_getter(vm, player_id, &path, &name)
+}
+
+fn mo_get_layer_motion(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
+    if args.is_empty() {
+        return Err(TjsThrow::error("bad parameter count"));
+    }
+    let name = arg_str(args, 0);
+    let (player, path) = {
+        let s = vm.native_state::<MotionObjState>(this)?;
+        (s.player, s.path.clone())
+    };
+    let Some(player_id) = player else {
+        return Ok(Value::Void);
+    };
+    let found = {
+        let Ok(st) = vm.native_state::<PlayerState>(player_id) else {
+            return Ok(Value::Void);
+        };
+        st.engine.pose_find_descendant(&path, &name)
+    };
+    match found {
+        Some(found_path) => {
+            let obj = new_motion_obj(vm, player_id, found_path, false, String::new())?;
+            Ok(Value::Object(obj))
+        }
+        None => Ok(Value::Void),
+    }
+}
+
+fn mo_set_variable(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
+    if args.len() < 2 {
+        return Err(TjsThrow::error("bad parameter count"));
+    }
+    let name = arg_str(args, 0);
+    let value = arg_f64(args, 1);
+    let player = { vm.native_state::<MotionObjState>(this)?.player };
+    if let Some(player_id) = player {
+        if let Ok(st) = vm.native_state_mut::<PlayerState>(player_id) {
+            if st.engine.main_file.is_some() {
+                st.engine.set_variable(&name, value, 0.0, 0.0);
+            }
+        }
+    }
     Ok(Value::Void)
+}
+
+native_class! {
+    class MotionObjImpl: MOTION_OBJ_CLASS {
+        name: "MotionObj";
+        state: MotionObjState;
+        members: {
+            (method "finalize" => tjs2::native::empty_finalize),
+            (method "contains" => mo_contains),
+            (method "hitTest" => mo_hit_test),
+            (method "getLayerGetter" => mo_get_layer_getter),
+            (method "getLayerMotion" => mo_get_layer_motion),
+            (method "setVariable" => mo_set_variable),
+        }
+    }
 }
 
 fn pl_set_flip(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
@@ -2858,6 +3195,33 @@ fn sla_assign(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThro
     }
     Ok(Value::Void)
 }
+fn sla_finalize(vm: &mut Vm, this: ObjId) {
+    let (layer, target) = match vm.native_state::<LayerAdaptorState>(this) {
+        Ok(st) => (st.layer, st.target),
+        Err(_) => return,
+    };
+    if let Some(lid) = layer {
+        if let Ok(lst) = vm.native_state_mut::<LayerState>(lid) {
+            lst.pixels.fill(0);
+            lst.visible = false;
+            lst.touch_image();
+        }
+        if let Some(pid) = target {
+            if let Ok(pst) = vm.native_state_mut::<LayerState>(pid) {
+                pst.children.retain(|c| *c != lid);
+            }
+        }
+        if let Some(h) = host_handle(vm) {
+            let mut hb = h.borrow_mut();
+            hb.layers.retain(|l| *l != lid);
+            hb.need_render = true;
+        }
+    }
+    if let Ok(st) = vm.native_state_mut::<LayerAdaptorState>(this) {
+        st.layer = None;
+    }
+}
+
 fn sla_clear(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
     let (layer, target) = {
         let st = vm.native_state::<LayerAdaptorState>(this)?;
@@ -2946,6 +3310,7 @@ native_class! {
         name: "SeparateLayerAdaptor";
         state: LayerAdaptorState;
         construct: sla_construct;
+        finalize: sla_finalize;
         members: {
             (method "finalize" => tjs2::native::empty_finalize),
             (method "assign" => sla_assign),
@@ -3127,6 +3492,7 @@ pub(crate) fn d3d_emote_prepare(
         0.0
     };
     st.engine.progress(tick as f32, &methods, st.limit);
+    record_hit_frame(&mut st);
     let hit = D3DPlayerHit {
         attach: st.render_method.attachMat,
         width: if st.limit.view_w > 0.0 { st.limit.view_w } else { st.limit.width },

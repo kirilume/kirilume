@@ -1272,6 +1272,10 @@ pub fn decode_text_with(bytes: &[u8], encoding: Option<&str>) -> String {
             "utf16" | "utf16le" => Some(encoding_rs::UTF_16LE),
             "utf16be" => Some(encoding_rs::UTF_16BE),
             "eucjp" => Some(encoding_rs::EUC_JP),
+            "gbk" | "gb2312" | "cp936" | "ms936" | "windows936" | "euccn" => {
+                Some(encoding_rs::GBK)
+            }
+            "gb18030" => Some(encoding_rs::GB18030),
             _ => None,
         };
         if let Some(cs) = cs {
