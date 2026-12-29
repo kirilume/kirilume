@@ -91,6 +91,39 @@ impl Vm {
         Value::Object(self.alloc_obj(ScriptObject::native(store)))
     }
 
+    /// Invoke a property object's getter with an explicit `this`, ignoring the
+    /// `ObjThis` stored on the property object (reference
+    /// `ChangeClosureObjThis(Dest)` when a class member is copied into a new
+    /// instance).
+    pub(crate) fn property_object_get_as(
+        &mut self,
+        id: ObjId,
+        this: ObjId,
+    ) -> Result<Value, TjsThrow> {
+        let Some(st) = self.property_object_state(id) else {
+            return Err(TjsThrow::error("object is not a property"));
+        };
+        match st.get {
+            Some(g) => self.call_getter(this, Some(g)),
+            None => Err(TjsThrow::error("access denied")),
+        }
+    }
+
+    pub(crate) fn property_object_set_as(
+        &mut self,
+        id: ObjId,
+        this: ObjId,
+        val: Value,
+    ) -> Result<(), TjsThrow> {
+        let Some(st) = self.property_object_state(id) else {
+            return Err(TjsThrow::error("object is not a property"));
+        };
+        match st.set {
+            Some(s) => self.call_setter(this, Some(s), val, "property"),
+            None => Err(TjsThrow::error("access denied")),
+        }
+    }
+
     pub(crate) fn property_object_get(
         &mut self,
         id: ObjId,

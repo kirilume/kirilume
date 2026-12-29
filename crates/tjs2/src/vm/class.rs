@@ -776,7 +776,7 @@ impl Vm {
         // (e.g. `BGM extends BGMORIGINAL` uses BGMORIGINAL's `BGM(owner)`).
         if let Some(hit) = self.resolve_member(class_id, &class_name)? {
             let (r, _) =
-                self.call_member_slot_out(class_id, hit, &class_name, args, Some(inst))?;
+                self.call_member_slot_out(class_id, hit, &class_name, args, Some(inst), true)?;
             if let Value::Object(rid) = r {
                 return Ok(Value::Object(rid));
             }

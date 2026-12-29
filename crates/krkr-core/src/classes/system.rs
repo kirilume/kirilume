@@ -252,6 +252,10 @@ fn sys_exit(vm: &mut Vm, _this: ObjId, args: &[Value]) -> Result<Value, TjsThrow
     let code = arg_i64(args, 0) as i32;
     if let Some(h) = host_handle(vm) {
         let mut hb = h.borrow_mut();
+        // Reference tTJSNI_System::exit: ignored until startup succeeds.
+        if !hb.startup_success {
+            return Ok(Value::Void);
+        }
         hb.exit_code = code;
         hb.exit_requested = true;
         hb.close_requested = true;
@@ -262,7 +266,11 @@ fn sys_exit(vm: &mut Vm, _this: ObjId, args: &[Value]) -> Result<Value, TjsThrow
 fn sys_terminate(vm: &mut Vm, _this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let code = arg_i64(args, 0) as i32;
     if let Some(h) = host_handle(vm) {
-        h.borrow_mut().exit_code = code;
+        let mut hb = h.borrow_mut();
+        if !hb.startup_success {
+            return Ok(Value::Void);
+        }
+        hb.exit_code = code;
     }
     crate::classes::window::initiate_termination(vm);
     Ok(Value::Void)
@@ -1087,6 +1095,17 @@ fn st_delete_file(vm: &mut Vm, _this: ObjId, args: &[Value]) -> Result<Value, Tj
     Ok(Value::Integer(if ok { 1 } else { 0 }))
 }
 
+fn st_copy_file(vm: &mut Vm, _this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
+    if args.len() < 2 {
+        return Err(TjsThrow::error("too few arguments"));
+    }
+    let from = arg_str(args, 0);
+    let to = arg_str(args, 1);
+    let h = host_handle(vm).ok_or_else(|| TjsThrow::error("host not available"))?;
+    let ok = h.borrow().storage.copy_local(&from, &to);
+    Ok(Value::bool(ok))
+}
+
 fn st_move_file(vm: &mut Vm, _this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     if args.len() < 2 {
         return Err(TjsThrow::error("too few arguments"));
@@ -1141,6 +1160,7 @@ native_class! {
             (static method "selectFile" => st_select_file),
             (static method "setTextEncoding" => st_set_text_encoding),
             (static method "deleteFile" => st_delete_file),
+            (static method "copyFile" => st_copy_file),
             (static method "moveFile" => st_move_file),
             (static method "clearArchiveCache" => st_clear_archive_cache),
             (static method "searchCD" => st_search_cd),
@@ -1222,6 +1242,7 @@ fn scripts_eval_storage(vm: &mut Vm, _this: ObjId, args: &[Value]) -> Result<Val
     if args.is_empty() {
         return Err(TjsThrow::error("too few arguments"));
     }
+    let result_needed = !vm.native_result_discarded();
     let name = arg_str(args, 0);
     let mode = arg_str(args, 1);
     let ctx = args.get(2).and_then(|v| v.as_object());
@@ -1232,10 +1253,12 @@ fn scripts_eval_storage(vm: &mut Vm, _this: ObjId, args: &[Value]) -> Result<Val
     let r = match data {
         ScriptStorageData::Bytecode(bytes) => vm.eval_bytecode_with_this(&name, &bytes, ctx),
         ScriptStorageData::Binary(bytes) => tjs2::load_binary_value(vm, &bytes),
-        ScriptStorageData::Text(text) => vm.eval_expression_with_this(&text, ctx),
+        ScriptStorageData::Text(text) => {
+            vm.eval_expression_with_this_mode(&text, ctx, result_needed)
+        }
     };
     match r {
-        Ok(v) => Ok(v),
+        Ok(v) => Ok(if result_needed { v } else { Value::Void }),
         Err(e) => Err(as_script_exception(vm, e)),
     }
 }
@@ -1284,9 +1307,10 @@ fn scripts_eval(vm: &mut Vm, _this: ObjId, args: &[Value]) -> Result<Value, TjsT
     if args.is_empty() {
         return Err(TjsThrow::error("too few arguments"));
     }
+    let result_needed = !vm.native_result_discarded();
     let code = arg_str(args, 0);
     let ctx = args.get(3).and_then(|v| v.as_object());
-    match vm.eval_expression_with_this(&code, ctx) {
+    match vm.eval_expression_with_this_mode(&code, ctx, result_needed) {
         Ok(v) => Ok(v),
         Err(e) => Err(as_script_exception(vm, e)),
     }

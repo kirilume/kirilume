@@ -1070,6 +1070,43 @@ impl Vm {
                 apply_out_writes(proto, pc, frame, writes);
                 frame.stack.push(r);
             }
+            Op::CallVoid(argc) => {
+                let args = self.take_call_args(frame, argc)?;
+                let callee = pop(&mut frame.stack)?;
+                let caller_this = self.caller_this();
+                let (_, writes) =
+                    self.call_value_out_ex(callee, Some(caller_this), args, false)?;
+                let pc = frame.pc as u32;
+                apply_out_writes(proto, pc, frame, writes);
+            }
+            Op::CallMethodVoid(name, argc) => {
+                let args = self.take_call_args(frame, argc)?;
+                let recv = pop(&mut frame.stack)?;
+                let (_, writes) = self.call_method_out_ex(recv, name, args, false)?;
+                let pc = frame.pc as u32;
+                apply_out_writes(proto, pc, frame, writes);
+            }
+            Op::CallThisMethodVoid(name, argc) => {
+                let args = self.take_call_args(frame, argc)?;
+                let this_id = frame.this_id(self.globals);
+                let (_, writes) =
+                    self.call_this_method_out_ex(this_id, name, args, false)?;
+                let pc = frame.pc as u32;
+                apply_out_writes(proto, pc, frame, writes);
+            }
+            Op::CallSuperMethodVoid(argc) => {
+                let args = self.take_call_args(frame, argc)?;
+                let key = pop(&mut frame.stack)?;
+                let name = ops::to_string(&key);
+                let this_id = frame.this_id(self.globals);
+                let sup = frame
+                    .super_class
+                    .ok_or_else(|| TjsThrow::error("cannot use 'super' outside a class"))?;
+                let (_, writes) =
+                    self.call_super_method_out_ex(sup, this_id, &name, args, false)?;
+                let pc = frame.pc as u32;
+                apply_out_writes(proto, pc, frame, writes);
+            }
             Op::New(argc) => {
                 let args = self.take_call_args(frame, argc)?;
                 let callee = pop(&mut frame.stack)?;

@@ -198,6 +198,15 @@ pub enum Op {
     /// Call a method looked up on the frame's `super` class with `this` bound
     /// to the current frame's receiver (`[name, args...] -> result`).
     CallSuperMethod(Argc),
+    /// Result-discarded variants of the call instructions above (reference
+    /// `CALL`/`CALLD`/`CALLI` with destination register 0, i.e. a NULL result
+    /// pointer). Native methods observe this through
+    /// `Vm::native_result_discarded` (`Scripts.eval` compiles its source as a
+    /// script instead of a `return` expression in that case).
+    CallVoid(Argc),
+    CallMethodVoid(String, Argc),
+    CallThisMethodVoid(String, Argc),
+    CallSuperMethodVoid(Argc),
     New(Argc),
     Return,
     Throw,

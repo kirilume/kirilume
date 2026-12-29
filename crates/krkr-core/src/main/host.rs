@@ -37,6 +37,10 @@ pub struct Host {
     pub storage: StorageManager,
     pub started: Instant,
     pub exit_requested: bool,
+    /// Reference `TVPStartupSuccess`: false until `startup.tjs` has finished
+    /// executing. `System.exit` / `System.terminate` are no-ops while false
+    /// (FHA's startup.tjs calls `System.exit()` when `-debugwin` is absent).
+    pub startup_success: bool,
     pub close_requested: bool,
     pub event_disabled: bool,
     pub exception_handler: Value,
@@ -163,6 +167,7 @@ impl Host {
             storage,
             started: Instant::now(),
             exit_requested: false,
+            startup_success: false,
             close_requested: false,
             event_disabled: false,
             exception_handler: Value::Void,

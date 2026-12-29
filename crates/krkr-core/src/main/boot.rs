@@ -233,6 +233,10 @@ pub(crate) fn boot_vm_with_vfs(
             }
         }
     }
+    // Reference TVPExecuteStartupScript sets TVPStartupSuccess after
+    // startup.tjs returns; System.exit/terminate called during startup
+    // (e.g. FHA's -debugwin check) are ignored.
+    handle.borrow_mut().startup_success = true;
 
     // TVPExecuteStartupScript: optional loose AfterStartup.tjs.
     let after_startup = handle.borrow().storage.base_dir.join("AfterStartup.tjs");

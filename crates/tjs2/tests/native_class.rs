@@ -177,6 +177,37 @@ native_class! {
     }
 }
 
+fn discard_probe(vm: &mut Vm, _this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
+    let discarded = vm.native_result_discarded();
+    vm.put_global("lastDiscarded", Value::Integer(if discarded { 1 } else { 0 }));
+    Ok(Value::Integer(if discarded { 1 } else { 0 }))
+}
+
+native_class! {
+    class DiscardProbe: DISCARD_PROBE_CLASS {
+        name: "DiscardProbe";
+        state: ();
+        members: {
+            (static method "ping" => discard_probe),
+        }
+    }
+}
+
+#[test]
+fn native_method_observes_discarded_call_result() {
+    let src = "var res;\nDiscardProbe.ping();\nvar a = lastDiscarded;\n\
+        var x = DiscardProbe.ping();\nvar b = lastDiscarded;\n\
+        res = a * 100 + b * 10 + x;";
+    let program = tjs2::compile(src).expect("compile");
+    let mut vm = Vm::new(program);
+    vm.register_native_class(&DISCARD_PROBE_CLASS).expect("register");
+    vm.run().expect("run");
+    match vm.get_global("res") {
+        Value::Integer(i) => assert_eq!(i, 100),
+        other => panic!("expected integer, got {:?}", other),
+    }
+}
+
 #[test]
 fn native_out_params_write_back_to_local_variables() {
     let src = "var res;\nvar p = new OutProbe();\n\

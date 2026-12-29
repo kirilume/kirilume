@@ -14,6 +14,67 @@ fn eval(src: &str) -> Value {
     vm.get_global("res")
 }
 
+#[test]
+fn class_member_property_object_is_rebound_to_instance() {
+    // Reference RegisterObjectMember copies class members into each new
+    // instance and unconditionally rebinds object values' ObjThis to the
+    // instance. A top-level `property` assigned with `&Class.member = &Prop`
+    // must run its getter with the instance as `this` (FHA/KISS pattern:
+    // `&SystemActionBase.qsaveBookmarkNumber = &PropQSaveBookmarkNumber`
+    // whose getter reads `kag`).
+    let src = "property GlobalProp { getter { return kag.v; } }\n\
+        class Base {\n\
+            var _kag;\n\
+            property kag { getter { return _kag; } }\n\
+            function Base(w) { _kag = w; }\n\
+        }\n\
+        &Base.q = &GlobalProp;\n\
+        var b = new Base(%[v: 42]);\n\
+        res = b.q;";
+    assert_eq!(eval_int(src), 42);
+}
+
+#[test]
+fn top_level_nested_function_declarations_are_global() {
+    // Reference tTJSInterCodeContext::Commit puts every function declared
+    // under ctTopLevel (even inside blocks / untaken branches) into the
+    // script prologue as a member of `this` (Fate/hollow ataraxia's
+    // disposerplugin.tjs defines teardownGarbage inside an if block).
+    let src = "if (true) { function nestedA() { return 3; } }\n\
+        if (false) { function nestedB() { return 4; } }\n\
+        res = nestedA() + nestedB();";
+    assert_eq!(eval_int(src), 7);
+}
+
+#[test]
+fn preprocessor_identifiers_allow_non_ascii_letters() {
+    // Reference `TJS_iswalpha` accepts Unicode letters, so Japanese
+    // preprocessor variable names (used by Fate/hollow ataraxia's init.tjs)
+    // are valid.
+    let src = "@set(記録を見る時に記録されていない所は見ないようにする = 1)\n\
+        @if(記録を見る時に記録されていない所は見ないようにする==1)\n\
+        res = 7;\n@endif\n";
+    assert_eq!(eval_int(src), 7);
+}
+
+#[test]
+fn expression_mode_without_result_accepts_statements() {
+    // Reference `Scripts.eval` with a discarded result still compiles in
+    // expression mode (trailing ';') but does not prepend `return`, so
+    // function/var declarations are valid. Requesting a result wraps the
+    // source in `return`, where `function name {}` is not an expression.
+    let src = "function checkRegistedKey { return 'useful'; } function checkDisc { return 'useful'; }";
+    assert!(tjs2::compiler::compile_expression(src, false).is_ok());
+    assert!(tjs2::compiler::compile_expression(src, true).is_err());
+    let program = tjs2::compiler::compile_expression("var x = 4;", false).expect("compile");
+    let mut vm = Vm::new(program);
+    vm.run().expect("run");
+    match vm.get_global("x") {
+        Value::Integer(4) => {}
+        other => panic!("expected 4, got {:?}", other),
+    }
+}
+
 fn eval_int(src: &str) -> i64 {
     match eval(src) {
         Value::Integer(i) => i,
@@ -366,11 +427,20 @@ fn frame_locals_are_per_call() {
         eval_int("function f(n) { var s = n * 2; return s; } res = f(3) + f(4);"),
         14
     );
-    // `var` bindings are function-scoped and hoisted to slots, so `x` is a
-    // local from the start of the call and the later `var x = 2` resets it.
+    // TJS2 `var` bindings are block-scoped (reference EnterBlock /
+    // Namespace.Push): an inner `var` shadows the outer binding and does not
+    // hoist into the enclosing function scope.
     assert_eq!(
-        eval_int("function f() { x = 5; { var x = 2; } return x; } res = f();"),
-        2
+        eval_int("function f() { var x = 5; { var x = 2; } return x; } res = f();"),
+        5
+    );
+    // Reusing the same `var i` name in nested loops creates shadowing block
+    // scopes instead of corrupting the outer loop counter.
+    assert_eq!(
+        eval_int(
+            "function f() { var n = 0; for (var i = 0; i < 3; i++) { for (var i = 0; i < 2; i++) { n++; } } return n; } res = f();"
+        ),
+        6
     );
 }
 
@@ -1847,5 +1917,23 @@ fn class_without_own_constructor_resolves_base_class_name_member() {
              res = d.x;"
         ),
         0
+    );
+}
+
+#[test]
+fn class_member_incontextof_binding_is_rebound_to_instance() {
+    // Reference RegisterObjectMember copies non-static class members onto the
+    // new instance and unconditionally calls ChangeClosureObjThis(instance),
+    // overriding a prior `incontextof` binding on the class member (Mahoyo
+    // overrides KAGWaveSoundBuffer methods with
+    // `... incontextof global.KAGWaveSoundBuffer`).
+    assert_eq!(
+        eval_int(
+            "class Buf { var v = 0; function Buf() {} function get() { return v; } }\n\
+             Buf.get = function() { v = 7; return v; } incontextof Buf;\n\
+             var inst = new Buf();\n\
+             res = inst.get() + inst.v;"
+        ),
+        14
     );
 }

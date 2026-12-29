@@ -807,6 +807,19 @@ impl StorageManager {
         }
     }
 
+    pub fn copy_local(&self, from: &str, to: &str) -> bool {
+        self.resolve_misses.borrow_mut().clear();
+        let Some(src) = self.local_accessible_path(from) else {
+            return false;
+        };
+        let rel = self.strip_base(to);
+        let dest = self.base_dir.join(rel);
+        if let Some(parent) = dest.parent() {
+            let _ = self.vfs.create_dir_all(parent);
+        }
+        self.vfs.copy(&src, &dest).is_ok()
+    }
+
     pub fn move_local(&self, from: &str, to: &str) -> bool {
         self.resolve_misses.borrow_mut().clear();
         let Some(src) = self.local_accessible_path(from) else {

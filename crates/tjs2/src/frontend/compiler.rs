@@ -116,12 +116,27 @@ struct FinallyCtx {
     with_depth: usize,
 }
 
+/// One TJS2 compile-time namespace level (reference `tTJSLocalNamespace`
+/// level pushed by blocks, `for`, `switch` and `catch`).
+struct ScopeFrame {
+    /// Whether `var` in this scope creates local frame slots (reference
+    /// `Namespace.GetLevel() >= base`); false at top-level script root and
+    /// class-body level where declarations become members on `this`.
+    local: bool,
+    /// Names declared in this scope (duplicate `var` reuses the slot).
+    declared: HashMap<String, u32>,
+    /// Bindings shadowed/created by this scope, restored on exit.
+    saved: Vec<(String, Option<u32>)>,
+}
+
 struct FnCtx {
     code: Vec<Op>,
     handlers: Vec<TryHandler>,
     loops: Vec<LoopCtx>,
-    /// Local bindings by name; only names bound in this function.
+    /// Visible local bindings by name (innermost scope wins).
     locals: HashMap<String, u32>,
+    /// Compile-time block scope stack.
+    scopes: Vec<ScopeFrame>,
     next_slot: u32,
     /// Whether `...` argument forwarding is valid here (functions only, not
     /// top-level script code).
@@ -152,6 +167,7 @@ impl FnCtx {
             handlers: Vec::new(),
             loops: Vec::new(),
             locals: HashMap::new(),
+            scopes: Vec::new(),
             next_slot: 0,
             allow_omit,
             with_slots: Vec::new(),
@@ -169,19 +185,80 @@ impl FnCtx {
         self.code.len() - 1
     }
 
-    /// Get or create a named local slot.
-    fn add_local(&mut self, name: &str) -> u32 {
-        if let Some(&slot) = self.locals.get(name) {
-            return slot;
+    fn slot(&self, name: &str) -> Option<u32> {
+        self.locals.get(name).copied()
+    }
+
+    fn current_scope_local(&self) -> bool {
+        self.scopes.last().map(|s| s.local).unwrap_or(false)
+    }
+
+    fn enter_scope(&mut self, local: bool) {
+        self.scopes.push(ScopeFrame {
+            local,
+            declared: HashMap::new(),
+            saved: Vec::new(),
+        });
+    }
+
+    fn exit_scope(&mut self) {
+        if let Some(frame) = self.scopes.pop() {
+            for (name, prev) in frame.saved.into_iter().rev() {
+                match prev {
+                    Some(slot) => {
+                        self.locals.insert(name, slot);
+                    }
+                    None => {
+                        self.locals.remove(&name);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Declare `name` in the innermost scope. Returns `None` when the scope
+    /// is not a local scope (declaration becomes a member on `this`).
+    fn declare_var(&mut self, name: &str) -> Option<u32> {
+        let frame = self.scopes.last_mut()?;
+        if !frame.local {
+            return None;
+        }
+        if let Some(&slot) = frame.declared.get(name) {
+            return Some(slot);
         }
         let slot = self.next_slot;
         self.next_slot += 1;
-        self.locals.insert(name.to_string(), slot);
-        slot
+        let prev = self.locals.insert(name.to_string(), slot);
+        frame.declared.insert(name.to_string(), slot);
+        frame.saved.push((name.to_string(), prev));
+        Some(slot)
     }
 
-    fn slot(&self, name: &str) -> Option<u32> {
-        self.locals.get(name).copied()
+    /// Remove the innermost visible binding of `name` (compile-time `delete`).
+    fn delete_local(&mut self, name: &str) -> bool {
+        for i in (0..self.scopes.len()).rev() {
+            if self.scopes[i].declared.remove(name).is_some() {
+                let pos = self.scopes[i]
+                    .saved
+                    .iter()
+                    .rposition(|(n, _)| n == name);
+                if let Some(pos) = pos {
+                    let (_, prev) = self.scopes[i].saved.remove(pos);
+                    match prev {
+                        Some(slot) => {
+                            self.locals.insert(name.to_string(), slot);
+                        }
+                        None => {
+                            self.locals.remove(name);
+                        }
+                    }
+                } else {
+                    self.locals.remove(name);
+                }
+                return true;
+            }
+        }
+        false
     }
 
     /// Allocate an anonymous compiler temporary slot.
@@ -232,53 +309,6 @@ fn record_call_out_args(ctx: &mut FnCtx, pc: usize, args: &[CallArg], argc: &Arg
     }
 }
 
-/// Collect function-scoped `var` / function / class declaration names, without
-/// descending into nested function bodies or class member bodies (those are
-/// separate functions with their own local namespaces).
-fn collect_var_names(stmts: &[Stmt], out: &mut Vec<String>) {
-    for stmt in stmts {
-        match stmt {
-            Stmt::Var(items) => {
-                for (name, _) in items {
-                    out.push(name.clone());
-                }
-            }
-            Stmt::FuncDecl { name, .. } => out.push(name.clone()),
-            Stmt::ClassDecl { name, .. } => out.push(name.clone()),
-            Stmt::Block(body) => collect_var_names(body, out),
-            Stmt::If { then, else_, .. } => {
-                collect_var_names(std::slice::from_ref(then), out);
-                if let Some(e) = else_ {
-                    collect_var_names(std::slice::from_ref(e), out);
-                }
-            }
-            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
-                collect_var_names(std::slice::from_ref(body), out);
-            }
-            Stmt::For { init, body, .. } => {
-                if let Some(init) = init {
-                    collect_var_names(std::slice::from_ref(init), out);
-                }
-                collect_var_names(std::slice::from_ref(body), out);
-            }
-            Stmt::Try { body, catch, .. } => {
-                collect_var_names(std::slice::from_ref(body), out);
-                if let Some((_, catch_body)) = catch {
-                    collect_var_names(std::slice::from_ref(catch_body), out);
-                }
-            }
-            Stmt::Switch { cases, .. } => {                for c in cases {
-                    collect_var_names(&c.body, out);
-                }
-            }
-            Stmt::With { body, .. } => {
-                collect_var_names(std::slice::from_ref(body), out);
-            }
-            _ => {}
-        }
-    }
-}
-
 /// Collect class declarations that belong to the top-level context, no matter
 /// how deeply nested in blocks, stopping at function and class bodies (which
 /// have their own scopes). Reference TJS2 hoists all of these into the script
@@ -323,6 +353,56 @@ fn collect_top_class_decls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a Stmt>) {
             }
             Stmt::With { body, .. } => {
                 collect_top_class_decls(std::slice::from_ref(body), out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Collect every function declaration in a top-level script, descending into
+/// blocks and control-flow statements but not into nested function bodies or
+/// class bodies (reference `tTJSInterCodeContext::Commit` pushes any function
+/// context whose parent is `ctTopLevel` into `NonLocalFunctionDeclVector`).
+fn collect_top_func_decls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a Stmt>) {
+    for s in stmts {
+        match s {
+            Stmt::FuncDecl { .. } => out.push(s),
+            Stmt::Block(body) => collect_top_func_decls(body, out),
+            Stmt::If { then, else_, .. } => {
+                collect_top_func_decls(std::slice::from_ref(then), out);
+                if let Some(e) = else_ {
+                    collect_top_func_decls(std::slice::from_ref(e), out);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
+                collect_top_func_decls(std::slice::from_ref(body), out);
+            }
+            Stmt::For { init, body, .. } => {
+                if let Some(init) = init {
+                    collect_top_func_decls(std::slice::from_ref(init), out);
+                }
+                collect_top_func_decls(std::slice::from_ref(body), out);
+            }
+            Stmt::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                collect_top_func_decls(std::slice::from_ref(body), out);
+                if let Some((_, catch_body)) = catch {
+                    collect_top_func_decls(std::slice::from_ref(catch_body), out);
+                }
+                if let Some(finally_body) = finally {
+                    collect_top_func_decls(std::slice::from_ref(finally_body), out);
+                }
+            }
+            Stmt::Switch { cases, .. } => {
+                for c in cases {
+                    collect_top_func_decls(&c.body, out);
+                }
+            }
+            Stmt::With { body, .. } => {
+                collect_top_func_decls(std::slice::from_ref(body), out);
             }
             _ => {}
         }
@@ -410,48 +490,6 @@ fn strip_class_nested_funcs(stmt: &Stmt, out: &mut Vec<Stmt>) -> Stmt {
     }
 }
 
-/// Collect `catch (e)` binding names in source order.
-fn collect_catch_names(stmts: &[Stmt], out: &mut Vec<String>) {
-    for stmt in stmts {
-        match stmt {
-            Stmt::Block(body) => collect_catch_names(body, out),
-            Stmt::If { then, else_, .. } => {
-                collect_catch_names(std::slice::from_ref(then), out);
-                if let Some(e) = else_ {
-                    collect_catch_names(std::slice::from_ref(e), out);
-                }
-            }
-            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
-                collect_catch_names(std::slice::from_ref(body), out);
-            }
-            Stmt::For { init, body, .. } => {
-                if let Some(init) = init {
-                    collect_catch_names(std::slice::from_ref(init), out);
-                }
-                collect_catch_names(std::slice::from_ref(body), out);
-            }
-            Stmt::Try { body, catch, .. } => {
-                collect_catch_names(std::slice::from_ref(body), out);
-                if let Some((Some(name), catch_body)) = catch {
-                    out.push(name.clone());
-                    collect_catch_names(std::slice::from_ref(catch_body), out);
-                } else if let Some((None, catch_body)) = catch {
-                    collect_catch_names(std::slice::from_ref(catch_body), out);
-                }
-            }
-            Stmt::Switch { cases, .. } => {
-                for c in cases {
-                    collect_catch_names(&c.body, out);
-                }
-            }
-            Stmt::With { body, .. } => {
-                collect_catch_names(std::slice::from_ref(body), out);
-            }
-            _ => {}
-        }
-    }
-}
-
 struct Compiler {
     functions: Vec<Rc<FunctionProto>>,
     classes: Vec<ClassTemplate>,
@@ -480,38 +518,37 @@ impl Compiler {
     ) -> Result<u32, CompileError> {
         let mut ctx = FnCtx::new(allow_omit, is_top);
 
-        // Parameters occupy the first slots, in declaration order.
-        for p in &params {
-            ctx.add_local(&p.name);
-        }
-
-        if !is_top {
-            // Function-scoped bindings (`var`, function/class declarations).
-            // They are visible anywhere in the function (hoisting).
-            let mut names = Vec::new();
-            collect_var_names(body, &mut names);
-            for n in &names {
-                ctx.add_local(n);
-            }
-        }
-
-        // Catch bindings are local even at top level.
-        let mut catches = Vec::new();
-        collect_catch_names(body, &mut catches);
-        for n in &catches {
-            ctx.add_local(n);
-        }
-
-        // Duplicate param names: keep slot numbering aligned with `params`
-        // (the VM binds argument `i` to `locals[i]`).
-        if (params.len() as u32) > ctx.next_slot {
-            ctx.next_slot = params.len() as u32;
-        }
-
-        self.emit_param_defaults(&mut ctx, &params)?;
-        self.emit_hoisted(&mut ctx, body)?;
         if is_top {
+            // Top-level script root: declarations become members on `this`;
+            // nested blocks/loops push local scopes (reference ParseDefList
+            // starts at namespace level 0).
+            ctx.enter_scope(false);
+        } else {
+            // Reference ParseFunctionDef: an argument-level block scope, then
+            // the body block scope.
+            ctx.enter_scope(true);
+            for p in &params {
+                ctx.declare_var(&p.name);
+            }
+            // Duplicate param names: keep slot numbering aligned with `params`
+            // (the VM binds argument `i` to `locals[i]`).
+            if (params.len() as u32) > ctx.next_slot {
+                ctx.next_slot = params.len() as u32;
+            }
+            self.emit_param_defaults(&mut ctx, &params)?;
+            ctx.enter_scope(true);
+        }
+        if is_top {
+            // Reference tTJSInterCodeContext::Commit: every function context
+            // whose parent is ctTopLevel — even inside blocks/if/loops — is
+            // pushed to NonLocalFunctionDeclVector and registered on `this`
+            // in the script prologue, regardless of runtime control flow.
+            let mut decls: Vec<&Stmt> = Vec::new();
+            collect_top_func_decls(body, &mut decls);
+            self.emit_hoisted(&mut ctx, decls.into_iter())?;
             self.emit_top_class_hoists(&mut ctx, body)?;
+        } else {
+            self.emit_hoisted(&mut ctx, body)?;
         }
         for stmt in body {
             if !matches!(stmt, Stmt::FuncDecl { .. }) {
@@ -576,17 +613,21 @@ impl Compiler {
     /// invoking its (possibly missing) setter. Unresolved names are stored on
     /// `this` (the global object at top level).
     fn emit_store_decl(&self, ctx: &mut FnCtx, name: &str) {
-        match ctx.slot(name) {
-            Some(slot) => {
-                ctx.emit(Op::StoreLocal(slot));
-            }
-            None => {
-                ctx.emit(Op::StoreThisMemberIgnore(name.to_string()));
-            }
+        if let Some(slot) = ctx.declare_var(name) {
+            ctx.emit(Op::StoreLocal(slot));
+        } else {
+            ctx.emit(Op::StoreThisMemberIgnore(name.to_string()));
         }
     }
 
-    fn emit_hoisted(&mut self, ctx: &mut FnCtx, stmts: &[Stmt]) -> Result<(), CompileError> {
+    fn emit_hoisted<'a, I>(
+        &mut self,
+        ctx: &mut FnCtx,
+        stmts: I,
+    ) -> Result<(), CompileError>
+    where
+        I: IntoIterator<Item = &'a Stmt>,
+    {
         for s in stmts {
             if let Stmt::FuncDecl {
                 name,
@@ -601,7 +642,8 @@ impl Compiler {
                     ctx.nested_decls.push((name.clone(), idx));
                 }
                 ctx.emit(Op::MakeClosure(idx));
-                if ctx.slot(name).is_none() {
+                let local_scope = ctx.current_scope_local();
+                if !local_scope && ctx.slot(name).is_none() {
                     // Non-local function declarations are bound to the current
                     // `this` when registered (reference VM_CHGTHIS in
                     // RegisterFunction); class declarations stay unbound.
@@ -615,14 +657,28 @@ impl Compiler {
         Ok(())
     }
 
-    fn emit_block(&mut self, ctx: &mut FnCtx, stmts: &[Stmt]) -> Result<(), CompileError> {
-        self.emit_hoisted(ctx, stmts)?;
+    /// Emit statements in the current scope (used by switch cases, whose
+    /// bodies share the switch's block scope).
+    fn emit_stmts(&mut self, ctx: &mut FnCtx, stmts: &[Stmt]) -> Result<(), CompileError> {
+        // Top-level function declarations were already registered on `this`
+        // by the script prologue (including those nested in blocks), so they
+        // must not be emitted again as block-local functions here.
+        if !ctx.is_top {
+            self.emit_hoisted(ctx, stmts)?;
+        }
         for stmt in stmts {
             if !matches!(stmt, Stmt::FuncDecl { .. }) {
                 self.emit_stmt(ctx, stmt)?;
             }
         }
         Ok(())
+    }
+
+    fn emit_block(&mut self, ctx: &mut FnCtx, stmts: &[Stmt]) -> Result<(), CompileError> {
+        ctx.enter_scope(true);
+        let r = self.emit_stmts(ctx, stmts);
+        ctx.exit_scope();
+        r
     }
 
     /// Push the innermost `with` object (receiver for `.member` syntax).
@@ -666,16 +722,14 @@ impl Compiler {
         }
     }
 
-    /// Emit a `var` declaration binding (creates/replaces the global member
-    /// when no local slot exists).
+    /// Emit a `var` declaration binding: declares in the current block scope
+    /// (shadowing an outer binding of the same name), or creates/replaces the
+    /// member on `this` in a non-local (top-level / class-body) scope.
     fn emit_var_store_name(&self, ctx: &mut FnCtx, name: &str) {
-        match ctx.slot(name) {
-            Some(slot) => {
-                ctx.emit(Op::StoreLocal(slot));
-            }
-            None => {
-                ctx.emit(Op::StoreThisMemberIgnore(name.to_string()));
-            }
+        if let Some(slot) = ctx.declare_var(name) {
+            ctx.emit(Op::StoreLocal(slot));
+        } else {
+            ctx.emit(Op::StoreThisMemberIgnore(name.to_string()));
         }
     }
 
@@ -770,41 +824,48 @@ impl Compiler {
                 step,
                 body,
             } => {
-                if let Some(init) = init {
-                    self.emit_stmt(ctx, init)?;
-                }
-                let top = ctx.here();
-                let jf_end = if let Some(cond) = cond {
-                    self.emit_expr(ctx, cond)?;
-                    Some(ctx.emit(Op::JumpIfFalse(0)))
-                } else {
-                    None
-                };
-                let loop_finally_depth = ctx.finally_stack.len();
-                ctx.loops.push(LoopCtx {
-                    break_patches: Vec::new(),
-                    continue_patches: Vec::new(),
-                    is_loop: true,
-                    finally_depth: loop_finally_depth,
-                });
-                self.emit_stmt(ctx, body)?;
-                let cont = ctx.here();
-                if let Some(step) = step {
-                    self.emit_expr_discard(ctx, step)?;
-                }
-                ctx.emit(Op::Jump(top));
-                let loop_ctx = ctx.loops.pop().unwrap();
-                let end = ctx.here();
-                if let Some(jf) = jf_end {
-                    ctx.patch_jump(jf, end);
-                }
-                for p in loop_ctx.continue_patches {
-                    ctx.patch_jump(p, cont);
-                }
-                for p in loop_ctx.break_patches {
-                    ctx.patch_jump(p, end);
-                }
-                Ok(())
+                // Reference EnterForCode pushes a block scope around the
+                // init, condition, body and step clauses.
+                ctx.enter_scope(true);
+                let r = (|| -> Result<(), CompileError> {
+                    if let Some(init) = init {
+                        self.emit_stmt(ctx, init)?;
+                    }
+                    let top = ctx.here();
+                    let jf_end = if let Some(cond) = cond {
+                        self.emit_expr(ctx, cond)?;
+                        Some(ctx.emit(Op::JumpIfFalse(0)))
+                    } else {
+                        None
+                    };
+                    let loop_finally_depth = ctx.finally_stack.len();
+                    ctx.loops.push(LoopCtx {
+                        break_patches: Vec::new(),
+                        continue_patches: Vec::new(),
+                        is_loop: true,
+                        finally_depth: loop_finally_depth,
+                    });
+                    self.emit_stmt(ctx, body)?;
+                    let cont = ctx.here();
+                    if let Some(step) = step {
+                        self.emit_expr_discard(ctx, step)?;
+                    }
+                    ctx.emit(Op::Jump(top));
+                    let loop_ctx = ctx.loops.pop().unwrap();
+                    let end = ctx.here();
+                    if let Some(jf) = jf_end {
+                        ctx.patch_jump(jf, end);
+                    }
+                    for p in loop_ctx.continue_patches {
+                        ctx.patch_jump(p, cont);
+                    }
+                    for p in loop_ctx.break_patches {
+                        ctx.patch_jump(p, end);
+                    }
+                    Ok(())
+                })();
+                ctx.exit_scope();
+                r
             }
             Stmt::Break => {
                 let Some(target_depth) = ctx.loops.last().map(|l| l.finally_depth) else {
@@ -854,50 +915,58 @@ impl Compiler {
                 ctx.emit(Op::StoreLocal(t));
                 ctx.emit(Op::Pop);
 
-                let mut case_jumps: Vec<Option<usize>> = Vec::with_capacity(cases.len());
-                let mut default_idx: Option<usize> = None;
-                for (i, case) in cases.iter().enumerate() {
-                    match &case.value {
-                        Some(v) => {
-                            ctx.emit(Op::LoadLocal(t));
-                            self.emit_expr(ctx, v)?;
-                            // Original `switch` compares with NormalCompare (==).
-                            ctx.emit(Op::Binary(BinOp::Eq));
-                            let j = ctx.emit(Op::JumpIfTrue(0));
-                            case_jumps.push(Some(j));
-                        }
-                        None => {
-                            default_idx = Some(i);
-                            case_jumps.push(None);
+                // Reference EnterSwitchCode pushes a block scope covering all
+                // case bodies (declarations are visible across cases and leave
+                // scope after the switch).
+                ctx.enter_scope(true);
+                let r = (|| -> Result<(), CompileError> {
+                    let mut case_jumps: Vec<Option<usize>> = Vec::with_capacity(cases.len());
+                    let mut default_idx: Option<usize> = None;
+                    for (i, case) in cases.iter().enumerate() {
+                        match &case.value {
+                            Some(v) => {
+                                ctx.emit(Op::LoadLocal(t));
+                                self.emit_expr(ctx, v)?;
+                                // Original `switch` compares with NormalCompare (==).
+                                ctx.emit(Op::Binary(BinOp::Eq));
+                                let j = ctx.emit(Op::JumpIfTrue(0));
+                                case_jumps.push(Some(j));
+                            }
+                            None => {
+                                default_idx = Some(i);
+                                case_jumps.push(None);
+                            }
                         }
                     }
-                }
-                let no_match = ctx.jump_placeholder();
+                    let no_match = ctx.jump_placeholder();
 
-                let switch_finally_depth = ctx.finally_stack.len();
-                ctx.loops.push(LoopCtx {
-                    break_patches: Vec::new(),
-                    continue_patches: Vec::new(),
-                    is_loop: false,
-                    finally_depth: switch_finally_depth,
-                });
-                let mut body_pcs: Vec<u32> = Vec::with_capacity(cases.len());
-                for (i, case) in cases.iter().enumerate() {
-                    let pc = ctx.here();
-                    body_pcs.push(pc);
-                    if let Some(j) = case_jumps[i] {
-                        ctx.patch_jump(j, pc);
+                    let switch_finally_depth = ctx.finally_stack.len();
+                    ctx.loops.push(LoopCtx {
+                        break_patches: Vec::new(),
+                        continue_patches: Vec::new(),
+                        is_loop: false,
+                        finally_depth: switch_finally_depth,
+                    });
+                    let mut body_pcs: Vec<u32> = Vec::with_capacity(cases.len());
+                    for (i, case) in cases.iter().enumerate() {
+                        let pc = ctx.here();
+                        body_pcs.push(pc);
+                        if let Some(j) = case_jumps[i] {
+                            ctx.patch_jump(j, pc);
+                        }
+                        self.emit_stmts(ctx, &case.body)?;
                     }
-                    self.emit_block(ctx, &case.body)?;
-                }
-                let switch_ctx = ctx.loops.pop().unwrap();
-                let end = ctx.here();
-                let no_match_target = default_idx.map(|i| body_pcs[i]).unwrap_or(end);
-                ctx.patch_jump(no_match, no_match_target);
-                for p in switch_ctx.break_patches {
-                    ctx.patch_jump(p, end);
-                }
-                Ok(())
+                    let switch_ctx = ctx.loops.pop().unwrap();
+                    let end = ctx.here();
+                    let no_match_target = default_idx.map(|i| body_pcs[i]).unwrap_or(end);
+                    ctx.patch_jump(no_match, no_match_target);
+                    for p in switch_ctx.break_patches {
+                        ctx.patch_jump(p, end);
+                    }
+                    Ok(())
+                })();
+                ctx.exit_scope();
+                r
             }
             Stmt::With { expr, body } => {
                 let slot = ctx.temp();
@@ -1017,15 +1086,20 @@ impl Compiler {
                 h.end = try_end;
                 h.catch = catch_pc;
             }
-            if let Some(name) = catch_name {
-                let slot = ctx.slot(name).ok_or_else(|| {
+            let catch_scope = if let Some(name) = catch_name {
+                // Reference EnterCatchCode enters a block scope and declares
+                // the catch receiver variable in it.
+                ctx.enter_scope(true);
+                let slot = ctx.declare_var(name).ok_or_else(|| {
                     CompileError::new(0, "internal error: catch binding slot missing")
                 })?;
                 ctx.emit(Op::StoreLocal(slot));
                 ctx.emit(Op::Pop);
+                true
             } else {
                 ctx.emit(Op::Pop);
-            }
+                false
+            };
             let protect_catch = finally_stmt.is_some();
             let mut h_catch_idx: Option<u32> = None;
             if protect_catch {
@@ -1047,6 +1121,9 @@ impl Compiler {
             }
             let catch_start = ctx.here();
             let catch_result = self.emit_stmt(ctx, catch_body);
+            if catch_scope {
+                ctx.exit_scope();
+            }
             let catch_end = ctx.here();
             if let Some(idx) = h_catch_idx {
                 ctx.finally_stack.pop();
@@ -1294,23 +1371,10 @@ impl Compiler {
             })
             .collect();
         let mut ictx = FnCtx::new(true, false);
-        let mut inames = Vec::new();
-        // Nested class declarations become instance members (registered on
-        // `this` at class initialisation), not local slots.
-        let extra_for_names: Vec<Stmt> = extra_stmts
-            .iter()
-            .filter(|s| !matches!(s, Stmt::ClassDecl { .. }))
-            .cloned()
-            .collect();
-        collect_var_names(&extra_for_names, &mut inames);
-        for n in &inames {
-            ictx.add_local(n);
-        }
-        let mut icatches = Vec::new();
-        collect_catch_names(&extra_stmts, &mut icatches);
-        for n in &icatches {
-            ictx.add_local(n);
-        }
+        // Class-body level: declarations at this level become members on
+        // `this` (reference class base namespace level 2); nested blocks
+        // push local scopes.
+        ictx.enter_scope(false);
         self.emit_hoisted(&mut ictx, &extra_stmts)?;
         for item in &class_items {
             match item {
@@ -1362,24 +1426,15 @@ impl Compiler {
         // BGMORIGINAL's `BGM(owner)`).
         let ctor_idx = if let Some((params, unnamed_rest, body)) = ctor_parts {
             let mut cctx = FnCtx::new(true, false);
+            cctx.enter_scope(true);
             for p in &params {
-                cctx.add_local(&p.name);
-            }
-            let mut names = Vec::new();
-            collect_var_names(&body, &mut names);
-            for n in &names {
-                cctx.add_local(n);
-            }
-            let mut catches = Vec::new();
-            collect_catch_names(&body, &mut catches);
-            for n in &catches {
-                cctx.add_local(n);
+                cctx.declare_var(&p.name);
             }
             if (params.len() as u32) > cctx.next_slot {
                 cctx.next_slot = params.len() as u32;
             }
-
             self.emit_param_defaults(&mut cctx, &params)?;
+            cctx.enter_scope(true);
             self.emit_hoisted(&mut cctx, &body)?;
             for s in &body {
                 if !matches!(s, Stmt::FuncDecl { .. }) {
@@ -1527,6 +1582,13 @@ impl Compiler {
             ctx.emit(Op::Pop);
             return Ok(());
         }
+        if let Expr::Call { callee, args } = expr {
+            // Reference codegen uses destination register 0 for calls whose
+            // value is discarded, passing a NULL result pointer to the callee
+            // (`Scripts.eval` relies on this to compile its source as a
+            // script rather than a `return` expression).
+            return self.emit_call(ctx, callee, args, true);
+        }
         if let Expr::Update { inc, target, .. } = expr {
             // A discarded postfix update can be emitted as a prefix update:
             // the old value is never observed.
@@ -1541,6 +1603,104 @@ impl Compiler {
         }
         self.emit_expr(ctx, expr)?;
         ctx.emit(Op::Pop);
+        Ok(())
+    }
+
+    /// Emit a call expression. `discard` selects the result-discarded
+    /// instruction variant (reference `CALL`/`CALLD`/`CALLI` with
+    /// destination register 0), which native methods observe through
+    /// `Vm::native_result_discarded`.
+    fn emit_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        callee: &Expr,
+        args: &[CallArg],
+        discard: bool,
+    ) -> Result<(), CompileError> {
+        if let Expr::Ident(name) = callee {
+            if ctx.slot(name).is_none() {
+                // A non-local bare call is a direct method call on the
+                // this-proxy in the reference VM (`T_THIS_PROXY . name`
+                // with VM_CALLD), whose FuncCall falls back to the
+                // global object when `this` has no such member.
+                let argc = self.emit_call_args(ctx, args)?;
+                let op = if discard {
+                    Op::CallThisMethodVoid(name.clone(), argc.clone())
+                } else {
+                    Op::CallThisMethod(name.clone(), argc.clone())
+                };
+                let pc = ctx.emit(op);
+                record_call_out_args(ctx, pc, args, &argc);
+                return Ok(());
+            }
+        }
+        if let Expr::WithMember(name) = callee {
+            self.emit_with_object(ctx)?;
+            let argc = self.emit_call_args(ctx, args)?;
+            let op = if discard {
+                Op::CallMethodVoid(name.clone(), argc.clone())
+            } else {
+                Op::CallMethod(name.clone(), argc.clone())
+            };
+            let pc = ctx.emit(op);
+            record_call_out_args(ctx, pc, args, &argc);
+            return Ok(());
+        }
+        if let Expr::Member { object, name } = callee {
+            if matches!(object.as_ref(), Expr::Super) {
+                ctx.emit(Op::ConstStr(Rc::from(name.as_str())));
+                let argc = self.emit_call_args(ctx, args)?;
+                let op = if discard {
+                    Op::CallSuperMethodVoid(argc.clone())
+                } else {
+                    Op::CallSuperMethod(argc.clone())
+                };
+                let pc = ctx.emit(op);
+                record_call_out_args(ctx, pc, args, &argc);
+                return Ok(());
+            }
+            self.emit_expr(ctx, object)?;
+            let argc = self.emit_call_args(ctx, args)?;
+            let op = if discard {
+                Op::CallMethodVoid(name.clone(), argc.clone())
+            } else {
+                Op::CallMethod(name.clone(), argc.clone())
+            };
+            let pc = ctx.emit(op);
+            record_call_out_args(ctx, pc, args, &argc);
+        } else if let Expr::Index { object, index } = callee {
+            if matches!(object.as_ref(), Expr::Super) {
+                self.emit_expr(ctx, index)?;
+                let argc = self.emit_call_args(ctx, args)?;
+                let op = if discard {
+                    Op::CallSuperMethodVoid(argc.clone())
+                } else {
+                    Op::CallSuperMethod(argc.clone())
+                };
+                let pc = ctx.emit(op);
+                record_call_out_args(ctx, pc, args, &argc);
+                return Ok(());
+            }
+            self.emit_expr(ctx, callee)?;
+            let argc = self.emit_call_args(ctx, args)?;
+            let op = if discard {
+                Op::CallVoid(argc.clone())
+            } else {
+                Op::Call(argc.clone())
+            };
+            let pc = ctx.emit(op);
+            record_call_out_args(ctx, pc, args, &argc);
+        } else {
+            self.emit_expr(ctx, callee)?;
+            let argc = self.emit_call_args(ctx, args)?;
+            let op = if discard {
+                Op::CallVoid(argc.clone())
+            } else {
+                Op::Call(argc.clone())
+            };
+            let pc = ctx.emit(op);
+            record_call_out_args(ctx, pc, args, &argc);
+        }
         Ok(())
     }
 
@@ -1966,58 +2126,7 @@ impl Compiler {
                 ctx.emit(Op::GetIndex);
                 Ok(())
             }
-            Expr::Call { callee, args } => {
-                if let Expr::Ident(name) = callee.as_ref() {
-                    if ctx.slot(name).is_none() {
-                        // A non-local bare call is a direct method call on the
-                        // this-proxy in the reference VM (`T_THIS_PROXY . name`
-                        // with VM_CALLD), whose FuncCall falls back to the
-                        // global object when `this` has no such member.
-                        let argc = self.emit_call_args(ctx, args)?;
-                        let pc = ctx.emit(Op::CallThisMethod(name.clone(), argc.clone()));
-                        record_call_out_args(ctx, pc, args, &argc);
-                        return Ok(());
-                    }
-                }
-                if let Expr::WithMember(name) = callee.as_ref() {
-                    self.emit_with_object(ctx)?;
-                    let argc = self.emit_call_args(ctx, args)?;
-                    let pc = ctx.emit(Op::CallMethod(name.clone(), argc.clone()));
-                    record_call_out_args(ctx, pc, args, &argc);
-                    return Ok(());
-                }
-                if let Expr::Member { object, name } = callee.as_ref() {
-                    if matches!(object.as_ref(), Expr::Super) {
-                        ctx.emit(Op::ConstStr(Rc::from(name.as_str())));
-                        let argc = self.emit_call_args(ctx, args)?;
-                        let pc = ctx.emit(Op::CallSuperMethod(argc.clone()));
-                        record_call_out_args(ctx, pc, args, &argc);
-                        return Ok(());
-                    }
-                    self.emit_expr(ctx, object)?;
-                    let argc = self.emit_call_args(ctx, args)?;
-                    let pc = ctx.emit(Op::CallMethod(name.clone(), argc.clone()));
-                    record_call_out_args(ctx, pc, args, &argc);
-                } else if let Expr::Index { object, index } = callee.as_ref() {
-                    if matches!(object.as_ref(), Expr::Super) {
-                        self.emit_expr(ctx, index)?;
-                        let argc = self.emit_call_args(ctx, args)?;
-                        let pc = ctx.emit(Op::CallSuperMethod(argc.clone()));
-                        record_call_out_args(ctx, pc, args, &argc);
-                        return Ok(());
-                    }
-                    self.emit_expr(ctx, callee)?;
-                    let argc = self.emit_call_args(ctx, args)?;
-                    let pc = ctx.emit(Op::Call(argc.clone()));
-                    record_call_out_args(ctx, pc, args, &argc);
-                } else {
-                    self.emit_expr(ctx, callee)?;
-                    let argc = self.emit_call_args(ctx, args)?;
-                    let pc = ctx.emit(Op::Call(argc.clone()));
-                    record_call_out_args(ctx, pc, args, &argc);
-                }
-                Ok(())
-            }
+            Expr::Call { callee, args } => self.emit_call(ctx, callee, args, false),
             Expr::New { callee, args } => {
                 self.emit_expr(ctx, callee)?;
                 let argc = self.emit_call_args(ctx, args)?;
@@ -2171,11 +2280,9 @@ impl Compiler {
     fn emit_delete(&mut self, ctx: &mut FnCtx, target: &Expr) -> Result<(), CompileError> {
         match target {
             Expr::Ident(name) => {
-                if ctx.locals.contains_key(name) {
-                    // Deleting a local unbinds the name for the rest of the
-                    // function's compilation (matching TJS2's namespace
-                    // removal at compile time).
-                    ctx.locals.remove(name);
+                if ctx.delete_local(name) {
+                    // Deleting a local removes the innermost namespace binding
+                    // at compile time (reference Namespace.Remove).
                     ctx.emit(Op::ConstInt(1));
                 } else {
                     ctx.emit(Op::DeleteThisMember(name.clone()));

@@ -395,7 +395,9 @@ impl<'a> Evaluator<'a> {
     }
 
     fn next_tok(&mut self) -> Result<Tok, CompileError> {
-        while self.pos < self.chars.len() && self.chars[self.pos].is_whitespace() {
+        while self.pos < self.chars.len()
+            && matches!(self.chars[self.pos], ' ' | '\t' | '\n' | '\r' | '\x0c' | '\x0b')
+        {
             self.pos += 1;
         }
         if self.pos >= self.chars.len() {
@@ -522,11 +524,13 @@ impl<'a> Evaluator<'a> {
                 // 32-bit int semantics of the original evaluator.
                 Ok(Tok::Num(value as i32 as i64))
             }
-            c if c.is_ascii_alphabetic() || c == '_' => {
+            c if c.is_ascii_alphabetic() || !c.is_ascii() || c == '_' => {
+                // Reference `TJS_iswalpha` treats every multi-byte (non-ASCII)
+                // character as an alphabetic identifier character.
                 let start = self.pos;
                 while self.pos < self.chars.len() {
                     let ch = self.chars[self.pos];
-                    if ch.is_ascii_alphanumeric() || ch == '_' {
+                    if ch.is_ascii_alphanumeric() || !ch.is_ascii() || ch == '_' {
                         self.pos += 1;
                     } else {
                         break;

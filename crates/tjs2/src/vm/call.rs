@@ -19,9 +19,13 @@ impl Vm {
         f: NativeMethodFn,
         this: ObjId,
         args: &[Value],
+        result_needed: bool,
     ) -> Result<(Value, Vec<(usize, Value)>), TjsThrow> {
         let saved = std::mem::take(&mut self.native_out_writes);
+        let saved_discarded = self.native_result_discarded;
+        self.native_result_discarded = !result_needed;
         let r = f(self, this, args);
+        self.native_result_discarded = saved_discarded;
         let writes = std::mem::take(&mut self.native_out_writes);
         self.native_out_writes = saved;
         Ok((r?, writes))
@@ -32,6 +36,16 @@ impl Vm {
         callee: Value,
         this: Option<ObjId>,
         args: Vec<Value>,
+    ) -> Result<(Value, Vec<(usize, Value)>), TjsThrow> {
+        self.call_value_out_ex(callee, this, args, true)
+    }
+
+    pub(crate) fn call_value_out_ex(
+        &mut self,
+        callee: Value,
+        this: Option<ObjId>,
+        args: Vec<Value>,
+        result_needed: bool,
     ) -> Result<(Value, Vec<(usize, Value)>), TjsThrow> {
         let id = match callee {
             Value::Object(id) => id,
@@ -109,14 +123,18 @@ impl Vm {
             }
             Some(Target::Native(func, bound)) => {
                 let call_this = bound.or(this).unwrap_or(self.globals);
-                let r = self.invoke_native_with_out(func, call_this, &args);
+                let r = self
+                    .invoke_native_with_out(func, call_this, &args, result_needed);
                 self.recycle_args(args);
                 r
             }
             None => {
                 if let Some(f) = self.find_class_ops(id, |o| o.call) {
-                    let r = f(self, id, this, args)?;
-                    return Ok((r, Vec::new()));
+                    let saved_discarded = self.native_result_discarded;
+                    self.native_result_discarded = !result_needed;
+                    let r = f(self, id, this, args);
+                    self.native_result_discarded = saved_discarded;
+                    return r.map(|v| (v, Vec::new()));
                 }
                 Err(TjsThrow::error("not a function"))
             }
@@ -141,8 +159,11 @@ impl Vm {
         name: &str,
         args: Vec<Value>,
         this_override: Option<ObjId>,
+        result_needed: bool,
     ) -> Result<(Value, Vec<(usize, Value)>), TjsThrow> {
         let default_this = this_override.unwrap_or_else(|| self.effective_class_this(receiver));
+        let from_class = hit.from_class;
+        let receiver_is_class = self.is_class_object(receiver);
         match hit.slot {
             PropSlot::Data(v) => {
                 // A stored legacy property context acts like a callable
@@ -151,24 +172,28 @@ impl Vm {
                 if let Some((pctx, pthis)) = legacy::legacy_property_getter_info(self, &v) {
                     let prop_this = pthis.unwrap_or(default_this);
                     let f = legacy::call_legacy_property_get(self, &pctx, prop_this)?;
-                    return self.call_value_out(f, Some(prop_this), args);
+                    return self.call_value_out_ex(f, Some(prop_this), args, result_needed);
                 }
                 if let Value::Object(pid) = &v {
                     if self.is_property_object(*pid) {
-                        let prop_this = self.property_object_this(*pid).unwrap_or(default_this);
-                        let f = self.property_object_get(*pid, prop_this)?;
-                        return self.call_value_out(f, Some(prop_this), args);
+                        let (f, prop_this) = if from_class && !receiver_is_class {
+                            (self.property_object_get_as(*pid, default_this)?, default_this)
+                        } else {
+                            let sel = self.property_object_this(*pid).unwrap_or(default_this);
+                            (self.property_object_get(*pid, sel)?, sel)
+                        };
+                        return self.call_value_out_ex(f, Some(prop_this), args, result_needed);
                     }
                 }
                 // A class object's member closures are unbound, so calling
                 // e.g. `global.Base.Base(...)` uses the caller's `this`
                 // (multiple-inheritance base constructor pattern).
-                self.call_value_out(v, Some(default_this), args)
+                self.call_value_out_ex(v, Some(default_this), args, result_needed)
             }
             PropSlot::Accessor { get, .. } => match get {
                 Some(_) => {
                     let v = self.call_getter(default_this, get)?;
-                    self.call_value_out(v, Some(default_this), args)
+                    self.call_value_out_ex(v, Some(default_this), args, result_needed)
                 }
                 None => Err(TjsThrow::error(format!(
                     "property '{}' is not callable",
@@ -177,7 +202,8 @@ impl Vm {
             },
             PropSlot::NativeMethod(def) => match def.kind {
                 NativeMemberKind::Method(f) => {
-                    let r = self.invoke_native_with_out(f, default_this, &args);
+                    let r =
+                        self.invoke_native_with_out(f, default_this, &args, result_needed);
                     self.recycle_args(args);
                     r
                 }
@@ -193,7 +219,7 @@ impl Vm {
                         def.name
                     ))
                 })?;
-                let r = self.invoke_native_with_out(f, default_this, &args);
+                let r = self.invoke_native_with_out(f, default_this, &args, result_needed);
                 self.recycle_args(args);
                 r
             }
@@ -212,25 +238,47 @@ impl Vm {
         name: &str,
         args: Vec<Value>,
     ) -> Result<(Value, Vec<(usize, Value)>), TjsThrow> {
+        self.call_this_method_out_ex(this_id, name, args, true)
+    }
+
+    pub(crate) fn call_this_method_out_ex(
+        &mut self,
+        this_id: ObjId,
+        name: &str,
+        args: Vec<Value>,
+        result_needed: bool,
+    ) -> Result<(Value, Vec<(usize, Value)>), TjsThrow> {
         let globals = self.globals;
         self.ensure_valid(this_id)?;
         if let Some(hit) = self.resolve_member(this_id, name)? {
-            return self.call_member_slot_out(this_id, hit, name, args, None);
+            return self.call_member_slot_out(this_id, hit, name, args, None, result_needed);
         }
         if self.call_missing.contains(&this_id) && !self.missing_busy.contains(&this_id) {
             let missing_val = self.get_prop_value(&Value::Object(this_id), name)?;
             if !missing_val.is_void() {
-                return self.call_value_out(missing_val, Some(this_id), args);
+                return self.call_value_out_ex(missing_val, Some(this_id), args, result_needed);
             }
         }
         if this_id != globals {
             if let Some(hit) = self.resolve_member(globals, name)? {
-                return self.call_member_slot_out(globals, hit, name, args, Some(this_id));
+                return self.call_member_slot_out(
+                    globals,
+                    hit,
+                    name,
+                    args,
+                    Some(this_id),
+                    result_needed,
+                );
             }
             if self.call_missing.contains(&globals) && !self.missing_busy.contains(&globals) {
                 let missing_val = self.get_prop_value(&Value::Object(globals), name)?;
                 if !missing_val.is_void() {
-                    return self.call_value_out(missing_val, Some(this_id), args);
+                    return self.call_value_out_ex(
+                        missing_val,
+                        Some(this_id),
+                        args,
+                        result_needed,
+                    );
                 }
             }
         }
@@ -246,17 +294,27 @@ impl Vm {
         name: &str,
         args: Vec<Value>,
     ) -> Result<(Value, Vec<(usize, Value)>), TjsThrow> {
+        self.call_method_out_ex(receiver, name, args, true)
+    }
+
+    pub(crate) fn call_method_out_ex(
+        &mut self,
+        receiver: Value,
+        name: &str,
+        args: Vec<Value>,
+        result_needed: bool,
+    ) -> Result<(Value, Vec<(usize, Value)>), TjsThrow> {
         match &receiver {
             Value::Object(id) => {
                 let id = *id;
                 self.ensure_valid(id)?;
                 if let Some(hit) = self.resolve_member(id, name)? {
-                    return self.call_member_slot_out(id, hit, name, args, None);
+                    return self.call_member_slot_out(id, hit, name, args, None, result_needed);
                 }
                 if self.call_missing.contains(&id) && !self.missing_busy.contains(&id) {
                     let missing_val = self.get_prop_value(&Value::Object(id), name)?;
                     if !missing_val.is_void() {
-                        return self.call_value_out(missing_val, Some(id), args);
+                        return self.call_value_out_ex(missing_val, Some(id), args, result_needed);
                     }
                 }
                 Err(TjsThrow::error(format!(
@@ -311,15 +369,26 @@ impl Vm {
         name: &str,
         args: Vec<Value>,
     ) -> Result<(Value, Vec<(usize, Value)>), TjsThrow> {
+        self.call_super_method_out_ex(sup, this, name, args, true)
+    }
+
+    pub(super) fn call_super_method_out_ex(
+        &mut self,
+        sup: ObjId,
+        this: ObjId,
+        name: &str,
+        args: Vec<Value>,
+        result_needed: bool,
+    ) -> Result<(Value, Vec<(usize, Value)>), TjsThrow> {
         let hit_opt = self.resolve_member(sup, name)?;
         let hit = hit_opt
             .ok_or_else(|| TjsThrow::error(format!("super member '{}' not found", name)))?;
         match hit.slot {
-            PropSlot::Data(v) => self.call_value_out(v, Some(this), args),
+            PropSlot::Data(v) => self.call_value_out_ex(v, Some(this), args, result_needed),
             PropSlot::Accessor { get, .. } => match get {
                 Some(_) => {
                     let v = self.call_getter(this, get)?;
-                    self.call_value_out(v, Some(this), args)
+                    self.call_value_out_ex(v, Some(this), args, result_needed)
                 }
                 None => Err(TjsThrow::error(format!(
                     "property '{}' is not callable",
@@ -327,7 +396,9 @@ impl Vm {
                 ))),
             },
             PropSlot::NativeMethod(def) => match def.kind {
-                NativeMemberKind::Method(f) => self.invoke_native_with_out(f, this, &args),
+                NativeMemberKind::Method(f) => {
+                    self.invoke_native_with_out(f, this, &args, result_needed)
+                }
                 NativeMemberKind::Property { .. } => Err(TjsThrow::error(format!(
                     "property '{}' is not callable",
                     name
@@ -337,7 +408,7 @@ impl Vm {
                 let f = def
                     .construct
                     .ok_or_else(|| TjsThrow::error("native class has no constructor"))?;
-                self.invoke_native_with_out(f, this, &args)
+                self.invoke_native_with_out(f, this, &args, result_needed)
             }
         }
     }

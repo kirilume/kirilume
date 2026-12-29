@@ -134,6 +134,9 @@ pub struct Vm {
     /// Out-argument writes requested by the native call currently executing
     /// (`*param[i] = ...` in the reference engine).
     native_out_writes: Vec<(usize, Value)>,
+    /// True while a native call invoked with its result discarded is running
+    /// (reference `FuncCall` with `result == NULL`).
+    native_result_discarded: bool,
     /// Shared this-proxy object used by legacy register-machine frames (ra[-2]).
     pub(crate) legacy_proxy: Option<ObjId>,
     /// Instances currently running legacy class-context prologue code
@@ -340,6 +343,7 @@ impl Vm {
             missing_busy: HashSet::new(),
             last_regexp: None,
             native_out_writes: Vec::new(),
+            native_result_discarded: false,
             legacy_proxy: None,
             legacy_class_init_insts: Vec::new(),
             hidden_props: HashSet::new(),
@@ -445,6 +449,12 @@ impl Vm {
 
     pub fn set_out_param(&mut self, index: usize, value: Value) {
         self.native_out_writes.push((index, value));
+    }
+
+    /// Whether the native call currently executing was invoked with its
+    /// result discarded (reference `FuncCall` with a NULL result pointer).
+    pub fn native_result_discarded(&self) -> bool {
+        self.native_result_discarded
     }
 
     pub fn io_read_bin(&mut self, name: &str, mode: &str) -> Option<Vec<u8>> {
@@ -742,11 +752,26 @@ impl Vm {
         src: &str,
         this_obj: Option<ObjId>,
     ) -> Result<Value, TjsThrow> {
-        let program = match self.compile_expression_source(src, true) {
+        self.eval_expression_with_this_mode(src, this_obj, true)
+    }
+
+    /// Like [`eval_expression_with_this`] but mirrors `TVPExecuteExpression`
+    /// when the caller discards the result: expression mode still appends the
+    /// trailing `;`, but no `return` token is prepended, so statements such
+    /// as `var` and `function` declarations are accepted and the call yields
+    /// void.
+    pub fn eval_expression_with_this_mode(
+        &mut self,
+        src: &str,
+        this_obj: Option<ObjId>,
+        result_needed: bool,
+    ) -> Result<Value, TjsThrow> {
+        let program = match self.compile_expression_source(src, result_needed) {
             Ok(p) => p,
             Err(e) => return Err(TjsThrow::error(e.to_string())),
         };
-        self.execute_program_with_this(program, this_obj)
+        let v = self.execute_program_with_this(program, this_obj)?;
+        Ok(if result_needed { v } else { Value::Void })
     }
 
     /// Run another compiled program in this VM, sharing the global object.

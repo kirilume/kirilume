@@ -382,16 +382,24 @@ impl Vm {
     }
 
     /// Reading a class-defined method through an instance binds `this` to that
-    /// receiver (TJS2 copies class members into each instance with `ObjThis`
-    /// set; we bind lazily on read instead). The bound wrapper is cached on
+    /// receiver (reference `RegisterObjectMember` copies non-static class
+    /// members into each instance and unconditionally calls
+    /// `ChangeClosureObjThis(Dest)`, overriding any prior `incontextof`
+    /// binding; we bind lazily on read instead). The bound wrapper is cached on
     /// the receiver to avoid allocating one per method lookup.
     pub(super) fn bind_member_value(&mut self, receiver: ObjId, v: Value) -> Value {
         if let Value::Object(fid) = v {
-            let unbound = self.arena.get(fid).and_then(|o| match &o.data {
-                ObjectData::Closure(fo) if fo.this_obj.is_none() => Some(fo.clone()),
+            // Reference RegisterObjectMember unconditionally calls
+            // ChangeClosureObjThis(Dest) on every object-valued class member,
+            // including property objects (e.g. `&Class.prop = &GlobalProp`).
+            if self.is_property_object(fid) {
+                return self.bind_property_this(fid, Some(receiver));
+            }
+            let closure = self.arena.get(fid).and_then(|o| match &o.data {
+                ObjectData::Closure(fo) => Some(fo.clone()),
                 _ => None,
             });
-            if let Some(mut fo) = unbound {
+            if let Some(mut fo) = closure {
                 let key = BoundKey::Closure(fid);
                 if let Some(cached) = self.bound_get(receiver, key) {
                     return cached;
@@ -470,8 +478,17 @@ impl Vm {
                         } else {
                             receiver
                         };
-                        let st_this = self.property_object_this(*pid);
-                        let sel = st_this.unwrap_or(default_this);
+                        // Reference RegisterObjectMember copies class members
+                        // into each new instance and unconditionally rebinds
+                        // any object value's ObjThis to the instance — including
+                        // property objects. Keep that lazy here: a property
+                        // object taken from a class (e.g. a top-level property
+                        // assigned to a class member via `&Class.member = &Prop`)
+                        // runs its getter with the instance as `this`.
+                        if hit.from_class && !receiver_is_class {
+                            return self.property_object_get_as(*pid, receiver);
+                        }
+                        let sel = self.property_object_this(*pid).unwrap_or(default_this);
                         return self.property_object_get(*pid, sel);
                     }
                 }
@@ -1310,6 +1327,7 @@ impl Vm {
             }
         }
         if let Some(hit) = self.resolve_member(id, name)? {
+            let from_class = hit.from_class;
             match hit.slot {
                 PropSlot::Accessor { set, .. } => {
                     return self.call_setter(this, set, val, name);
@@ -1321,6 +1339,9 @@ impl Vm {
                     }
                     if let Value::Object(pid) = &existing {
                         if self.is_property_object(*pid) {
+                            if from_class && !self.is_class_object(id) {
+                                return self.property_object_set_as(*pid, this, val);
+                            }
                             let sel = self.property_object_this(*pid).unwrap_or(this);
                             return self.property_object_set(*pid, sel, val);
                         }
