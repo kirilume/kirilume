@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::ast::{CallArg, Expr, Param, Stmt};
+use crate::ast::{CallArg, Expr, Param, Stmt, SwitchCase};
 use crate::bytecode::{
     Argc, BinOp, CallArgKind, ClassTemplate, FunctionProto, Op, Program, PropertyTemplate,
     TryHandler, UnOp,
@@ -326,6 +326,87 @@ fn collect_top_class_decls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a Stmt>) {
             }
             _ => {}
         }
+    }
+}
+
+/// Extract function declarations nested inside class-body statements (for
+/// example `if (flag) { function f() {} }`). Reference TJS2 registers these
+/// as class members at compile time regardless of the surrounding control
+/// flow, so they must not be emitted as runtime local functions.
+fn strip_class_nested_funcs(stmt: &Stmt, out: &mut Vec<Stmt>) -> Stmt {
+    match stmt {
+        Stmt::FuncDecl { .. } => {
+            out.push(stmt.clone());
+            Stmt::Empty
+        }
+        Stmt::Block(body) => Stmt::Block(
+            body.iter()
+                .map(|s| strip_class_nested_funcs(s, out))
+                .collect(),
+        ),
+        Stmt::If { cond, then, else_ } => Stmt::If {
+            cond: cond.clone(),
+            then: Box::new(strip_class_nested_funcs(then, out)),
+            else_: else_
+                .as_ref()
+                .map(|e| Box::new(strip_class_nested_funcs(e, out))),
+        },
+        Stmt::While { cond, body } => Stmt::While {
+            cond: cond.clone(),
+            body: Box::new(strip_class_nested_funcs(body, out)),
+        },
+        Stmt::DoWhile { body, cond } => Stmt::DoWhile {
+            body: Box::new(strip_class_nested_funcs(body, out)),
+            cond: cond.clone(),
+        },
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+        } => Stmt::For {
+            init: init
+                .as_ref()
+                .map(|i| Box::new(strip_class_nested_funcs(i, out))),
+            cond: cond.clone(),
+            step: step.clone(),
+            body: Box::new(strip_class_nested_funcs(body, out)),
+        },
+        Stmt::Try {
+            body,
+            catch,
+            finally,
+        } => Stmt::Try {
+            body: Box::new(strip_class_nested_funcs(body, out)),
+            catch: catch.as_ref().map(|(name, body)| {
+                (
+                    name.clone(),
+                    Box::new(strip_class_nested_funcs(body, out)),
+                )
+            }),
+            finally: finally
+                .as_ref()
+                .map(|f| Box::new(strip_class_nested_funcs(f, out))),
+        },
+        Stmt::Switch { value, cases } => Stmt::Switch {
+            value: value.clone(),
+            cases: cases
+                .iter()
+                .map(|c| SwitchCase {
+                    value: c.value.clone(),
+                    body: c
+                        .body
+                        .iter()
+                        .map(|s| strip_class_nested_funcs(s, out))
+                        .collect(),
+                })
+                .collect(),
+        },
+        Stmt::With { expr, body } => Stmt::With {
+            expr: expr.clone(),
+            body: Box::new(strip_class_nested_funcs(body, out)),
+        },
+        other => other.clone(),
     }
 }
 
@@ -1171,7 +1252,33 @@ impl Compiler {
                         setter: setter_idx,
                     });
                 }
-                other => class_items.push(ClassItem::Stmt(other.clone())),
+                other => {
+                    let mut nested = Vec::new();
+                    let stripped = strip_class_nested_funcs(other, &mut nested);
+                    for f in nested {
+                        if let Stmt::FuncDecl {
+                            name: mname,
+                            params,
+                            unnamed_rest,
+                            body,
+                        } = f
+                        {
+                            if mname == name {
+                                ctor_parts = Some((params, unnamed_rest, body));
+                            } else {
+                                let idx = self.compile_function(
+                                    &mname,
+                                    params,
+                                    unnamed_rest,
+                                    &body,
+                                    false,
+                                )?;
+                                methods.push((mname, idx));
+                            }
+                        }
+                    }
+                    class_items.push(ClassItem::Stmt(stripped));
+                }
             }
         }
 

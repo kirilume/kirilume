@@ -1473,6 +1473,43 @@ res = a.v + ":" + ((a._pre !== void && a._pre.inst == a) ? "1" : "0");"#
 }
 
 #[test]
+fn conditional_function_decl_in_class_body_is_member() {
+    // Function declarations nested in class-body statements are registered
+    // as class members at compile time, regardless of the condition.
+    assert_eq!(
+        eval_str(
+            r#"var chose_novel = 1;
+class Plugin {
+  var selected = "";
+  function Plugin() {
+    if (chose_novel) selected = onReturnButtonClick();
+  }
+  if (chose_novel) {
+    function onReturnButtonClick() { return "back"; }
+  }
+}
+var p = new Plugin();
+res = p.selected;"#
+        ),
+        "back"
+    );
+    assert_eq!(
+        eval_int(
+            r#"var chose_novel = 0;
+class Plugin {
+  function Plugin() {}
+  if (chose_novel) {
+    function hidden() { return 42; }
+  }
+}
+var p = new Plugin();
+res = p.hidden();"#
+        ),
+        42
+    );
+}
+
+#[test]
 fn switch_uses_normal_comparison() {
     assert_eq!(
         eval_str(

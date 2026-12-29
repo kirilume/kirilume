@@ -446,20 +446,6 @@ fn window_remove(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsT
     Ok(Value::Void)
 }
 
-fn resize_primary_layer(vm: &mut Vm, this: ObjId) {
-    let (primary, iw, ih) = match vm.native_state::<WindowState>(this) {
-        Ok(st) => (st.primary_layer, st.inner_width, st.inner_height),
-        Err(_) => return,
-    };
-    if let Some(pid) = primary {
-        if let Ok(l) = vm.native_state_mut::<LayerState>(pid) {
-            if l.width != iw || l.height != ih {
-                l.apply_set_size(iw, ih);
-            }
-        }
-    }
-}
-
 fn window_set_size(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     if args.len() < 2 {
         return Err(TjsThrow::error("too few arguments"));
@@ -483,7 +469,6 @@ fn window_set_size(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tj
             }
         }
     }
-    resize_primary_layer(vm, this);
     mark_need_render(vm);
     Ok(Value::Void)
 }
@@ -496,12 +481,10 @@ fn window_set_inner_size(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Val
     let h = arg_i64(args, 1).max(0);
     {
         let st = vm.native_state_mut::<WindowState>(this)?;
+        st.width = w;
+        st.height = h;
         st.inner_width = w;
         st.inner_height = h;
-        if st.width == 0 || st.height == 0 {
-            st.width = w;
-            st.height = h;
-        }
     }
     if let Some(hs) = host_handle(vm) {
         let mut hb = hs.borrow_mut();
@@ -513,7 +496,6 @@ fn window_set_inner_size(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Val
             }
         }
     }
-    resize_primary_layer(vm, this);
     mark_need_render(vm);
     Ok(Value::Void)
 }
@@ -1228,8 +1210,22 @@ macro_rules! win_i64_prop {
     };
 }
 
-win_i64_prop!(win_get_width, win_set_width, width);
-win_i64_prop!(win_get_height, win_set_height, height);
+fn win_get_width(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
+    Ok(Value::Integer(vm.native_state::<WindowState>(this)?.width))
+}
+fn win_set_width(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
+    let w = tjs2::ops::to_integer(&val).max(0);
+    let h = vm.native_state::<WindowState>(this)?.inner_height;
+    window_set_size(vm, this, &[Value::Integer(w), Value::Integer(h)]).map(|_| ())
+}
+fn win_get_height(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
+    Ok(Value::Integer(vm.native_state::<WindowState>(this)?.height))
+}
+fn win_set_height(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
+    let h = tjs2::ops::to_integer(&val).max(0);
+    let w = vm.native_state::<WindowState>(this)?.inner_width;
+    window_set_size(vm, this, &[Value::Integer(w), Value::Integer(h)]).map(|_| ())
+}
 win_i64_prop!(win_get_min_width, win_set_min_width, min_width);
 win_i64_prop!(win_get_min_height, win_set_min_height, min_height);
 win_i64_prop!(win_get_max_width, win_set_max_width, max_width);

@@ -6,6 +6,8 @@
 //! PSB reader, physics and geometry live in the `emote` crate; this
 //! module mirrors the TJS-facing semantics of `emoteplayerclass.cpp`.
 
+mod emote_gpu;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -493,15 +495,26 @@ fn rm_unload(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow
         let p = krkr_core::main::plugin::storage_placed_path_vm(vm, &path);
         if p.is_empty() { path.clone() } else { p }
     };
-    if let Ok(st) = vm.native_state_mut::<ResourceManagerState>(this) {
-        st.cache.remove(&placed);
+    let removed = vm
+        .native_state_mut::<ResourceManagerState>(this)
+        .ok()
+        .and_then(|st| st.cache.remove(&placed));
+    if let Some(file) = removed {
+        emote_gpu::forget_file(file.uid());
     }
     Ok(Value::Void)
 }
 
 fn rm_unload_all(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
+    let uids: Vec<u64> = vm
+        .native_state::<ResourceManagerState>(this)
+        .map(|st| st.cache.values().map(|f| f.uid()).collect())
+        .unwrap_or_default();
     if let Ok(st) = vm.native_state_mut::<ResourceManagerState>(this) {
         st.cache.clear();
+    }
+    for uid in uids {
+        emote_gpu::forget_file(uid);
     }
     Ok(Value::Void)
 }
@@ -1534,7 +1547,18 @@ fn draw_to_adaptor(vm: &mut Vm, this: ObjId, ad_id: ObjId) -> Result<Value, TjsT
         canvas.clear();
         canvas.resize(need, 0);
     }
-    {
+    let gpu_ok = {
+        let st = vm.native_state_mut::<PlayerState>(this)?;
+        emote_gpu::render_emote_to_canvas(
+            &mut st.engine,
+            st.limit,
+            w as u32,
+            h as u32,
+            false,
+            &mut canvas,
+        )
+    };
+    if !gpu_ok {
         let st = vm.native_state_mut::<PlayerState>(this)?;
         let mut host = SoftEmoteHost::new(w as i32, h as i32, &mut canvas);
         let mut pool = EmoteMaskPool::default();
@@ -1587,16 +1611,29 @@ fn draw_to_layer(vm: &mut Vm, this: ObjId, layer_id: ObjId) -> Result<Value, Tjs
     let need = (w as usize)
         .saturating_mul(h as usize)
         .saturating_mul(4);
+    let clear = canvas.len() != need || is_self_clear || liw < w || lih < h;
     if canvas.len() != need {
         canvas.clear();
         canvas.resize(need, 0);
-    } else if is_self_clear || liw < w || lih < h {
-        canvas.fill(0);
     }
-    if !is_self_clear {
+    if !clear {
         read_layer_pixels(vm, layer_id, w, h, &mut canvas);
     }
-    {
+    let gpu_ok = {
+        let st = vm.native_state_mut::<PlayerState>(this)?;
+        emote_gpu::render_emote_to_canvas(
+            &mut st.engine,
+            st.limit,
+            w as u32,
+            h as u32,
+            clear,
+            &mut canvas,
+        )
+    };
+    if !gpu_ok {
+        if clear {
+            canvas.fill(0);
+        }
         let st = vm.native_state_mut::<PlayerState>(this)?;
         let mut host = SoftEmoteHost::new(w as i32, h as i32, &mut canvas);
         let mut pool = EmoteMaskPool::default();
@@ -3253,7 +3290,16 @@ fn sla_get_absolute(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, 
     let layer = vm.native_state::<LayerAdaptorState>(this)?.layer;
     if let Some(lid) = layer {
         if let Ok(lst) = vm.native_state::<LayerState>(lid) {
-            return Ok(Value::Integer(lst.absolute_order_index));
+            if let Some(pid) = lst.parent {
+                if let Ok(pst) = vm.native_state::<LayerState>(pid) {
+                    if pst.absolute_order_mode {
+                        return Ok(Value::Integer(lst.absolute_order_index));
+                    }
+                    if let Some(pos) = pst.children.iter().position(|x| *x == lid) {
+                        return Ok(Value::Integer(pos as i64));
+                    }
+                }
+            }
         }
     }
     Ok(Value::Integer(0))
@@ -3262,12 +3308,13 @@ fn sla_set_absolute(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, T
     let v = arg_i64(args, 0);
     let layer = vm.native_state::<LayerAdaptorState>(this)?.layer;
     if let Some(lid) = layer {
-        if let Ok(lst) = vm.native_state_mut::<LayerState>(lid) {
-            lst.absolute_order_index = v;
-        }
+        krkr_core::classes::layer_core::set_layer_absolute_index(vm, lid, v)?;
     }
     if let Ok(st) = vm.native_state_mut::<LayerAdaptorState>(this) {
         st.absolute = v;
+    }
+    if let Some(h) = host_handle(vm) {
+        h.borrow_mut().need_render = true;
     }
     Ok(Value::Void)
 }

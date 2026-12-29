@@ -2344,7 +2344,7 @@ fn exchange_join(vm: &mut Vm, id: ObjId, parent: Option<ObjId>, window: Option<O
 }
 
 /// `SetAbsoluteOrderIndex` (physical reorder by absolute index).
-fn set_layer_absolute_index(vm: &mut Vm, id: ObjId, idx: i64) -> Result<(), TjsThrow> {
+pub fn set_layer_absolute_index(vm: &mut Vm, id: ObjId, idx: i64) -> Result<(), TjsThrow> {
     let Some(pid) = vm.native_state::<LayerState>(id)?.parent else {
         return Ok(());
     };
