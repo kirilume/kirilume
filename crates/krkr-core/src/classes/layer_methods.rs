@@ -2458,6 +2458,9 @@ pub fn layer_release_touch_capture(vm: &mut Vm, this: ObjId, args: &[Value]) -> 
 // ---------------------------------------------------------------------------
 
 pub fn layer_begin_transition(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
+    // Transitions composite the layer subtree on the CPU from LayerState
+    // bitmaps; flush any GPU-published frames before starting one.
+    crate::render::wgpu_layers::sync_published_layers(vm);
     if args.is_empty() {
         return Err(TjsThrow::error("too few arguments"));
     }

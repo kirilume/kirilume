@@ -798,7 +798,13 @@ impl EmbeddedGame {
         // host canvas so frame size and input mapping never diverge.
         let frame = layer_core::render_viewport_frame(&mut self.vm);
         self.frame_count = self.frame_count.saturating_add(1);
-        self.last_frame = Some(frame.clone());
+        if force {
+            // Forced renders hand the frame buffer straight to the host; a
+            // cached copy would clone the full RGBA buffer every frame.
+            self.last_frame = None;
+        } else {
+            self.last_frame = Some(frame.clone());
+        }
         frame
     }
 }

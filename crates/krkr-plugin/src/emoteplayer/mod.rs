@@ -1596,6 +1596,17 @@ fn draw_to_adaptor(vm: &mut Vm, this: ObjId, ad_id: ObjId) -> Result<Value, TjsT
     Ok(Value::Void)
 }
 
+/// The GPU-direct publish path leaves `LayerState::pixels` stale, so it is
+/// only safe while the layer compositor will actually sample the published
+/// frame. When rendering falls back to a CPU path (unsupported blend layers,
+/// software compositor, active transitions on the target or an ancestor),
+/// draw through the CPU bitmap path so fallback rendering stays correct.
+fn gpu_layer_direct_usable(vm: &Vm, layer_id: ObjId) -> bool {
+    krkr_core::classes::layer_core::layer_in_active_window(vm, layer_id)
+        && !krkr_core::classes::layer_core::layer_or_ancestor_transition_active(vm, layer_id)
+        && krkr_core::render::wgpu_layers::active_window_gpu_composite_supported(vm)
+}
+
 fn draw_to_layer(vm: &mut Vm, this: ObjId, layer_id: ObjId) -> Result<Value, TjsThrow> {
     let (lw, lh, lname, liw, lih) = {
         let lst = vm.native_state::<LayerState>(layer_id)?;
@@ -1638,7 +1649,10 @@ fn draw_to_layer(vm: &mut Vm, this: ObjId, layer_id: ObjId) -> Result<Value, Tjs
     let clear = canvas.len() != need || is_self_clear || liw < w || lih < h;
     // Only publish via the GPU-direct path when the target layer is directly visible;
     // invisible offscreen work layers are read/copied through LayerState::pixels and must keep pixels updated.
-    if clear && krkr_core::classes::layer_core::node_visible(vm, layer_id) {
+    if clear
+        && krkr_core::classes::layer_core::node_visible(vm, layer_id)
+        && gpu_layer_direct_usable(vm, layer_id)
+    {
         let version = {
             let lst = vm.native_state_mut::<LayerState>(layer_id)?;
             if lst.image_width < w || lst.image_height < h {
@@ -3240,6 +3254,9 @@ fn sla_assign(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThro
     if src_id == dst_id {
         return Ok(Value::Void);
     }
+    // The source layer may hold a GPU-published frame whose bitmap is stale;
+    // flush it before copying pixels to the destination layer.
+    krkr_core::render::wgpu_layers::sync_published_layer_pixels(vm, src_id);
     let (w, h) = {
         let s = vm.native_state::<LayerState>(src_id)?;
         (s.width, s.height)

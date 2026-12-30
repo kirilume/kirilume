@@ -105,6 +105,14 @@ impl Bridge {
         self.frame.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
+    /// Whether a rendered frame is still waiting for the UI to take it.
+    pub fn has_pending_frame(&self) -> bool {
+        self.frame
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
     /// Pending host-UI request (if the engine is waiting for an answer).
     pub fn pending_request(&self) -> Option<(u64, HostUiRequest)> {
         self.pending
@@ -318,6 +326,10 @@ fn run_engine(
 ) -> Result<(), String> {
     // The main loop and the nested modal-loop pump run on this same worker
     // thread, so the receiver is shared through an `Rc<RefCell<_>>`.
+    // Initialise the shared GPU compositor up front: otherwise core layers
+    // fall back to the CPU compositor until a plugin (E-mote / D3D draw
+    // device) initialises wgpu, which costs ~20ms+ per frame on mobile.
+    let _ = krkr_core::render::wgpu_ctx::ensure();
     let cmd_rx = Rc::new(RefCell::new(cmd_rx));
     let pump_rx = cmd_rx.clone();
     let present_bridge = bridge.clone();
@@ -355,7 +367,10 @@ fn run_engine(
         if game.exit_requested() {
             break;
         }
-        if need_render || !rendered_first {
+        // Back-pressure: render only when the UI has consumed the previous
+        // frame. This keeps the engine from overwriting unseen frames (and
+        // stops rendering entirely while the app is in the background).
+        if (need_render || !rendered_first) && !bridge.has_pending_frame() {
             let (w, h, pixels) = game.render_rgba(true);
             publish_frame(bridge, ctx, w, h, pixels);
             rendered_first = true;

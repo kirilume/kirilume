@@ -2327,6 +2327,96 @@ mod tests {
     }
 }
 
+/// Letterbox-scale an RGBA frame (straight alpha) directly into an RGBA8
+/// buffer (R, G, B, 255), without the intermediate 0x00RRGGBB buffer.
+pub fn present_scale_rgba(dst: &mut [u8], dw: u32, dh: u32, src: &[u8], sw: u32, sh: u32) {
+    for p in dst.chunks_exact_mut(4) {
+        p[0] = 0;
+        p[1] = 0;
+        p[2] = 0;
+        p[3] = 255;
+    }
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return;
+    }
+    if src.len() < (sw as usize) * (sh as usize) * 4
+        || dst.len() < (dw as usize) * (dh as usize) * 4
+    {
+        return;
+    }
+    let bw = dw as f64;
+    let bh = dh as f64;
+    let swf = sw as f64;
+    let shf = sh as f64;
+    let scale = (bw / swf).min(bh / shf);
+    if scale <= 0.0 {
+        return;
+    }
+    let exact_w = swf * scale;
+    let exact_h = shf * scale;
+    let xpos = ((bw - exact_w) * 0.5) as i64;
+    let ypos = ((bh - exact_h) * 0.5) as i64;
+    let rw = exact_w as i64;
+    let rh = exact_h as i64;
+    if rw <= 0 || rh <= 0 {
+        return;
+    }
+    if rw == sw as i64 && rh == sh as i64 && xpos == 0 && ypos == 0 {
+        let total = (sw as usize) * (sh as usize) * 4;
+        dst[..total].copy_from_slice(&src[..total]);
+        for p in dst[..total].chunks_exact_mut(4) {
+            p[3] = 255;
+        }
+        return;
+    }
+    let sw_i = sw as i64;
+    let sh_i = sh as i64;
+    let inv_w = swf / rw as f64;
+    let inv_h = shf / rh as f64;
+    for ty in 0..rh {
+        let py = ypos + ty;
+        if py < 0 || py >= dh as i64 {
+            continue;
+        }
+        let sy = (ty as f64 + 0.5) * inv_h - 0.5;
+        let y0f = sy.floor();
+        let fy = (sy - y0f) as f32;
+        let y0 = (y0f as i64).clamp(0, sh_i - 1) as usize;
+        let y1 = ((y0f as i64) + 1).clamp(0, sh_i - 1) as usize;
+        let row0 = y0 * sw as usize * 4;
+        let row1 = y1 * sw as usize * 4;
+        let dst_row = py as usize * dw as usize;
+        for tx in 0..rw {
+            let px = xpos + tx;
+            if px < 0 || px >= dw as i64 {
+                continue;
+            }
+            let sx = (tx as f64 + 0.5) * inv_w - 0.5;
+            let x0f = sx.floor();
+            let fx = (sx - x0f) as f32;
+            let x0 = (x0f as i64).clamp(0, sw_i - 1) as usize;
+            let x1 = ((x0f as i64) + 1).clamp(0, sw_i - 1) as usize;
+            let i00 = row0 + x0 * 4;
+            let i10 = row0 + x1 * 4;
+            let i01 = row1 + x0 * 4;
+            let i11 = row1 + x1 * 4;
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+            let o = (dst_row + px as usize) * 4;
+            for c in 0..3 {
+                let v = src[i00 + c] as f32 * w00
+                    + src[i10 + c] as f32 * w10
+                    + src[i01 + c] as f32 * w01
+                    + src[i11 + c] as f32 * w11;
+                dst[o + c] = (v.round().clamp(0.0, 255.0)) as u8;
+            }
+            dst[o + 3] = 255;
+        }
+    }
+}
+
 /// Letterbox-scale an RGBA frame (straight alpha) into `dst` 0x00RRGGBB pixels.
 pub fn present_scale(dst: &mut [u32], dw: u32, dh: u32, src: &[u8], sw: u32, sh: u32) {
     for p in dst.iter_mut() {

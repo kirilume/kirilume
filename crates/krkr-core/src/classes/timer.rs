@@ -114,7 +114,11 @@ fn timer_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, Tj
         st.action_name = action_name;
     }
     if let Some(h) = host_handle(vm) {
-        h.borrow_mut().timers.push(this);
+        let mut hb = h.borrow_mut();
+        hb.timers.push(this);
+        // A new Timer may have overwritten the only script reference to an
+        // older one; check for unreachable timers at the next idle poll.
+        hb.timer_gc_requested = true;
     }
     Ok(Value::Void)
 }
@@ -140,9 +144,39 @@ fn timer_on_timer(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, Tj
         let st = vm.native_state::<TimerState>(this)?;
         (st.target.clone(), st.action_name.clone())
     };
+    if action_owner_invalid(vm, &target) {
+        // The action target (or a closure's bound `this`) has been
+        // invalidated. The reference engine's refcounted Timer is destroyed
+        // once script drops it; stop instead of raising "invalid object" on
+        // every interval.
+        if let Ok(st) = vm.native_state_mut::<TimerState>(this) {
+            st.enabled = false;
+        }
+        if let Some(h) = host_handle(vm) {
+            cancel_source_events(&h, this);
+        }
+        return Ok(Value::Void);
+    }
     let ev = make_action_event(vm, "onTimer", this);
     invoke_action_owner(vm, &target, &action_name, ev)?;
     Ok(Value::Void)
+}
+
+fn action_owner_invalid(vm: &Vm, target: &Value) -> bool {
+    let Value::Object(id) = target else {
+        return false;
+    };
+    match vm.arena.get(*id) {
+        None => true,
+        Some(o) if o.invalidated => true,
+        Some(o) => match &o.data {
+            tjs2::ObjectData::Closure(fo) => fo
+                .this_obj
+                .map(|t| vm.arena.get(t).map(|o| o.invalidated).unwrap_or(true))
+                .unwrap_or(false),
+            _ => false,
+        },
+    }
 }
 
 fn timer_get_interval(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
@@ -450,6 +484,15 @@ fn fire_timer(vm: &mut Vm, h: &HostHandle, id: ObjId, n: u32) -> Result<(), TjsT
 pub fn poll_events(vm: &mut Vm, now: i64) -> Result<bool, TjsThrow> {
     if let Some(h) = host_handle(vm) {
         crate::main::input::process_queued_input(vm, &h)?;
+        // Collect unreferenced timers while the VM is idle so a Timer that
+        // replaced an older one stops firing before its action target dies.
+        let collect = h.borrow().timer_gc_requested;
+        if collect && vm.can_collect_gc() {
+            h.borrow_mut().timer_gc_requested = false;
+            let mut roots = Vec::new();
+            h.borrow_mut().collect_gc_roots(vm, &mut roots);
+            vm.collect_garbage(&roots);
+        }
     }
     poll_timers(vm, now)?;
     deliver_all_events(vm)

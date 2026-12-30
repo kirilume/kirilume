@@ -480,6 +480,38 @@ pub fn node_visible(vm: &Vm, id: ObjId) -> bool {
     true
 }
 
+/// True when `id` or any ancestor layer has an active transition. GPU layer
+/// compositing renders transitioning subtrees on the CPU via
+/// `render_cache_raw`, which reads `LayerState::pixels`.
+pub fn layer_or_ancestor_transition_active(vm: &Vm, id: ObjId) -> bool {
+    let mut cur = Some(id);
+    let mut depth = 0;
+    while let Some(c) = cur {
+        if depth >= 64 {
+            break;
+        }
+        depth += 1;
+        let Ok(st) = vm.native_state::<LayerState>(c) else {
+            break;
+        };
+        if st.transition.as_ref().map(|t| t.active).unwrap_or(false) {
+            return true;
+        }
+        cur = st.parent;
+    }
+    false
+}
+
+/// True when `id` belongs to the active window's layer tree.
+pub fn layer_in_active_window(vm: &Vm, id: ObjId) -> bool {
+    let Some(win) = active_window_id(vm) else {
+        return false;
+    };
+    window_root_layers(vm, win)
+        .into_iter()
+        .any(|r| is_descendant_or_self(vm, id, r))
+}
+
 pub fn disabled_by_mode(vm: &Vm, win: ObjId, id: ObjId) -> bool {
     let Ok(ws) = vm.native_state::<WindowState>(win) else {
         return false;
@@ -1433,6 +1465,9 @@ fn composite_children_into(
 /// [`crate::classes::window::register_window_draw_device_ops`]), composition
 /// is delegated to that device.
 pub fn composite_window(vm: &mut Vm, win: ObjId, out: &mut Vec<u8>, ow: usize, oh: usize) {
+    // Software composition reads LayerState bitmaps; flush any GPU-published
+    // layer frames first so fallback rendering sees the current content.
+    crate::render::wgpu_layers::sync_published_layers(vm);
     let dev = vm
         .native_state::<crate::classes::window::WindowState>(win)
         .ok()
@@ -1583,6 +1618,7 @@ pub fn composite_root_layer_rgba(
     ow: usize,
     oh: usize,
 ) -> Vec<u8> {
+    crate::render::wgpu_layers::sync_published_layers(vm);
     let mut out = vec![0u8; ow * oh * 4];
     composite_root_into(vm, root, &mut out, ow, oh);
     out
@@ -1591,6 +1627,7 @@ pub fn composite_root_layer_rgba(
 /// Default software window composition (used by plugin draw devices that
 /// delegate frame composition back to the core Layer compositor).
 pub fn composite_window_default(vm: &mut Vm, win: ObjId, out: &mut Vec<u8>, ow: usize, oh: usize) {
+    crate::render::wgpu_layers::sync_published_layers(vm);
     composite_window_plain(vm, win, out, ow, oh);
 }
 
@@ -1994,16 +2031,15 @@ pub fn render_presented_frame(vm: &mut Vm, win_w: u32, win_h: u32) -> (u32, u32,
     let win_w = win_w.max(1);
     let win_h = win_h.max(1);
     let (sw, sh, src) = render_active_window_frame(vm);
-    let mut buf = vec![0u32; (win_w as usize) * (win_h as usize)];
-    crate::render::present_scale(&mut buf, win_w, win_h, &src, sw, sh);
-    let mut out = vec![0u8; (win_w as usize) * (win_h as usize) * 4];
-    for (i, px) in buf.iter().enumerate() {
-        let o = i * 4;
-        out[o] = ((px >> 16) & 0xff) as u8;
-        out[o + 1] = ((px >> 8) & 0xff) as u8;
-        out[o + 2] = (px & 0xff) as u8;
-        out[o + 3] = 255;
+    let total = (win_w as usize) * (win_h as usize) * 4;
+    // Common case: the active window already matches the viewport size 1:1,
+    // so the frame buffer can be reused directly (no scale / conversion pass).
+    if sw == win_w && sh == win_h && src.len() == total {
+        // Every capture / composite path already normalises alpha to 255.
+        return (win_w, win_h, src);
     }
+    let mut out = vec![0u8; total];
+    crate::render::present_scale_rgba(&mut out, win_w, win_h, &src, sw, sh);
     (win_w, win_h, out)
 }
 

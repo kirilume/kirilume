@@ -121,6 +121,8 @@ struct GpuLayersState {
     root_sigs: HashMap<ObjId, (u64, FrameTexture)>,
     root_draws: HashMap<ObjId, (u64, Vec<LayerDraw>)>,
     textures: HashMap<ObjId, CachedLayer>,
+    /// Bind groups for GPU-published layer frames, keyed by FrameTexture id.
+    published_bgs: HashMap<u64, (u64, wgpu::BindGroup)>,
     total_bytes: usize,
     frame_no: u64,
 }
@@ -135,6 +137,7 @@ impl Default for GpuLayersState {
             root_sigs: HashMap::new(),
             root_draws: HashMap::new(),
             textures: HashMap::new(),
+            published_bgs: HashMap::new(),
             total_bytes: 0,
             frame_no: 0,
         }
@@ -150,6 +153,9 @@ fn layers_state() -> &'static Mutex<GpuLayersState> {
 pub(crate) fn reset_cache() {
     if let Some(state) = LAYERS_STATE.get() {
         *state.lock().unwrap_or_else(|e| e.into_inner()) = GpuLayersState::default();
+    }
+    if let Some(m) = PUBLISHED_LAYERS.get() {
+        m.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
@@ -572,6 +578,16 @@ fn collect_draws(
     let ltype = st.layer_type;
     let ax = ox + (st.left as f32 * sx).round() as i64;
     let ay = oy + (st.top as f32 * sy).round() as i64;
+    if ltype == LT_BINDER {
+        // Binders are transparent containers with no own bounds; children are
+        // drawn directly into the parent target with the parent's clip.
+        for &c in &st.children {
+            if !collect_draws(vm, c, ax, ay, sx, sy, target, op_scale, clip, out) {
+                return false;
+            }
+        }
+        return true;
+    }
     let ww = st.width.max(0);
     let hh = st.height.max(0);
     let own_rect = (
@@ -583,14 +599,6 @@ fn collect_draws(
     let Some(clip) = intersect_clip(clip, own_rect) else {
         return true;
     };
-    if ltype == LT_BINDER {
-        for &c in &st.children {
-            if !collect_draws(vm, c, ax, ay, sx, sy, target, op_scale, clip, out) {
-                return false;
-            }
-        }
-        return true;
-    }
     if ltype != LT_OPAQUE && ltype != LT_ALPHA && ltype != LT_ADDALPHA {
         return false;
     }
@@ -830,6 +838,143 @@ fn prune_published_layers(vm: &Vm) {
     m.retain(|id, _| vm.arena.get(*id).is_some());
 }
 
+/// Read back a published GPU frame into the layer's CPU bitmap when the bitmap
+/// is still at the published version. Used by CPU consumers such as
+/// `SeparateLayerAdaptor.assign`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn sync_published_layer_pixels(vm: &mut Vm, layer: ObjId) -> bool {
+    let Some((frame, version)) = published_layers()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&layer).map(|p| (p.frame.clone(), p.version)))
+    else {
+        return false;
+    };
+    let Ok(st) = vm.native_state::<LayerState>(layer) else {
+        return false;
+    };
+    if st.pixel_version != version {
+        return false;
+    }
+    let Some(host) = crate::render::wgpu_ctx::current() else {
+        return false;
+    };
+    let Some(px) = host.read_frame(&frame) else {
+        return false;
+    };
+    let need = (frame.width as usize) * (frame.height as usize) * 4;
+    if px.len() != need {
+        return false;
+    }
+    let Ok(st) = vm.native_state_mut::<LayerState>(layer) else {
+        return false;
+    };
+    if st.pixel_version != version
+        || st.image_width != frame.width as i64
+        || st.image_height != frame.height as i64
+    {
+        return false;
+    }
+    st.pixels.clear();
+    st.pixels.extend_from_slice(&px);
+    st.touch_image();
+    true
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn sync_published_layer_pixels(_vm: &mut Vm, _layer: ObjId) -> bool {
+    false
+}
+
+/// Read back every stale published layer frame into `LayerState::pixels`.
+/// Called when rendering falls back to a CPU path (software compositor,
+/// transitions, plugin draw-device fallback) so those paths see the current
+/// GPU-rendered content.
+pub fn sync_published_layers(vm: &mut Vm) {
+    let ids: Vec<ObjId> = match published_layers().lock() {
+        Ok(m) if m.is_empty() => return,
+        Ok(m) => m.keys().copied().collect(),
+        Err(e) => e.into_inner().keys().copied().collect(),
+    };
+    for id in ids {
+        sync_published_layer_pixels(vm, id);
+    }
+}
+
+/// Whether the active window's layer tree can be composed on the GPU right
+/// now (every root passes `collect_draws`). When false the compositor falls
+/// back to the CPU and reads `LayerState::pixels`, so GPU-direct drawing must
+/// fall back to updating the layer bitmap instead of publishing a frame.
+pub fn active_window_gpu_composite_supported(vm: &Vm) -> bool {
+    if !gpu_layers_enabled() || !crate::render::wgpu_ctx::gpu_requested() {
+        return false;
+    }
+    let Some(win) = crate::classes::layer_core::active_window_id(vm) else {
+        return false;
+    };
+    let (ow, oh) = crate::classes::layer_core::window_canvas_size(vm, win);
+    if ow == 0 || oh == 0 {
+        return false;
+    }
+    let mut views = default_window_views(vm, win, ow, oh);
+    let has_draw_device = vm
+        .native_state::<crate::classes::window::WindowState>(win)
+        .map(|s| s.draw_device.is_some())
+        .unwrap_or(false);
+    if has_draw_device {
+        // The plugin draw device renders each core root at canvas size through
+        // `render_root_layer_frame`; unsupported roots fall back to CPU.
+        let scaled: Vec<GpuRootView> = crate::classes::layer_core::window_root_layers(vm, win)
+            .into_iter()
+            .map(|root| GpuRootView {
+                root,
+                dest_x: 0,
+                dest_y: 0,
+                dest_w: ow as i64,
+                dest_h: oh as i64,
+                opacity: 255,
+                target_type: LT_OPAQUE,
+            })
+            .collect();
+        views.extend(scaled);
+    }
+    let mut draws: Vec<LayerDraw> = Vec::new();
+    for v in &views {
+        let Ok(lst) = vm.native_state::<LayerState>(v.root) else {
+            continue;
+        };
+        let pw = lst.width.max(0);
+        let ph = lst.height.max(0);
+        if pw <= 0 || ph <= 0 || v.dest_w <= 0 || v.dest_h <= 0 {
+            continue;
+        }
+        let sx = v.dest_w as f32 / pw as f32;
+        let sy = v.dest_h as f32 / ph as f32;
+        let op_scale = v.opacity.clamp(0, 255) as f32 / 255.0;
+        let view_clip = (
+            v.dest_x,
+            v.dest_y,
+            v.dest_x + v.dest_w,
+            v.dest_y + v.dest_h,
+        );
+        if !collect_draws(
+            vm,
+            v.root,
+            v.dest_x,
+            v.dest_y,
+            sx,
+            sy,
+            v.target_type,
+            op_scale,
+            view_clip,
+            &mut draws,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 fn ensure_draw_bind_groups(
     vm: &Vm,
     host: &WgpuHost,
@@ -854,11 +999,9 @@ fn ensure_draw_bind_groups(
                     .map(|p| (p.frame.width, p.frame.height, p.version))
             })
             .map(|(pw, ph, pver)| {
-                d.u0 == 0.0
-                    && d.v0 == 0.0
-                    && d.u1 == 1.0
-                    && d.v1 == 1.0
-                    && pw == d.tex_w
+                // A published frame covers the whole layer image; the draw's
+                // UV rect may still be a sub-rect clipped by ancestors.
+                pw == d.tex_w
                     && ph == d.tex_h
                     && vm
                         .native_state::<LayerState>(d.id)
@@ -939,23 +1082,35 @@ fn ensure_draw_bind_groups(
                 .ok()
                 .and_then(|m| m.get(&d.id).map(|p| p.frame.clone()));
             if let Some(frame) = published {
-                if let Some(st_pipelines) = st.pipelines.as_ref() {
-                    let bgl_ref = st_pipelines.bgl.clone();
-                    let sampler_ref = st_pipelines.sampler.clone();
-                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("krkr-published-layer-bg"),
-                        layout: &bgl_ref,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(&frame.view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::Sampler(&sampler_ref),
-                            },
-                        ],
-                    });
+                let pipes = st
+                    .pipelines
+                    .as_ref()
+                    .map(|p| (p.bgl.clone(), p.sampler.clone()));
+                if let Some((bgl_ref, sampler_ref)) = pipes {
+                    let bg = match st.published_bgs.entry(frame.id) {
+                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                            e.get_mut().0 = frame_no;
+                            e.get().1.clone()
+                        }
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("krkr-published-layer-bg"),
+                                layout: &bgl_ref,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: wgpu::BindingResource::TextureView(&frame.view),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: wgpu::BindingResource::Sampler(&sampler_ref),
+                                    },
+                                ],
+                            });
+                            e.insert((frame_no, bg.clone()));
+                            bg
+                        }
+                    };
                     draw_bgs.push(Some(bg));
                     continue;
                 }
@@ -971,6 +1126,25 @@ fn ensure_draw_bind_groups(
             None => true,
         };
         if need {
+            // Reuse the cached texture + bind group when the size is unchanged:
+            // animated layers refresh every frame, so creating a fresh texture
+            // per frame would thrash GPU allocations.
+            let same_size = st
+                .textures
+                .get(&d.id)
+                .map(|t| t.width == d.tex_w && t.height == d.tex_h)
+                .unwrap_or(false);
+            if same_size {
+                if let Some(t) = st.textures.get_mut(&d.id) {
+                    upload_texture(host, &t.texture, d.tex_w, d.tex_h, &lst.pixels);
+                    t.version = version;
+                    t.used = frame_no;
+                    draw_bgs.push(Some(t.bind_group.clone()));
+                } else {
+                    draw_bgs.push(None);
+                }
+                continue;
+            }
             let Some(st_pipelines) = st.pipelines.as_ref() else {
                 draw_bgs.push(None);
                 continue;
@@ -1447,6 +1621,10 @@ pub fn render_window_views(
     // Prune stale/dead entries and bound total GPU texture memory.
     st.textures
         .retain(|id, t| vm.arena.get(*id).is_some() && frame_no.saturating_sub(t.used) < MAX_TEXTURE_AGE_FRAMES);
+    if frame_no % 120 == 0 {
+        st.published_bgs
+            .retain(|_, (used, _)| frame_no.saturating_sub(*used) < MAX_TEXTURE_AGE_FRAMES);
+    }
     st.total_bytes = st.textures.values().map(|t| t.bytes).sum();
     while st.total_bytes > MAX_CACHE_BYTES {
         let victim = st

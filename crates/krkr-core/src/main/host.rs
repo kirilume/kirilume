@@ -91,6 +91,9 @@ pub struct Host {
     /// Last error reported by the automation bridge (`AutoTest.lastError`).
     pub autotest_last_error: String,
     pub timers: Vec<ObjId>,
+    /// Set when a Timer is constructed so the next idle poll can collect
+    /// timers that lost their last script reference.
+    pub timer_gc_requested: bool,
     /// Extra script values held by native code (e.g. plugin callbacks) that
     /// must stay alive across arena GC cycles.
     pub extra_gc_roots: Vec<Value>,
@@ -198,6 +201,7 @@ impl Host {
             frame_count: 0,
             autotest_last_error: String::new(),
             timers: Vec::new(),
+            timer_gc_requested: false,
             extra_gc_roots: Vec::new(),
             async_triggers: Vec::new(),
             continuous: Vec::new(),
@@ -306,8 +310,10 @@ impl Host {
         // as an iteration cache (do not root every constructed layer).
         self.overlays.retain(|id| alive(*id));
         out.extend(self.overlays.iter().copied());
+        // Timers are owned by script references (like the reference engine's
+        // refcounted Timer); keep the host list only as a polling cache so
+        // unreferenced timers can be collected and stop firing.
         self.timers.retain(|id| alive(*id));
-        out.extend(self.timers.iter().copied());
         self.async_triggers.retain(|id| alive(*id));
         out.extend(self.async_triggers.iter().copied());
         self.sound_buffers.retain(|id| alive(*id));

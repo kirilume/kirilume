@@ -1574,10 +1574,14 @@ impl LauncherApp {
                 // Take a fresh canvas frame from the worker (if any).
                 if let Some(run) = self.running.as_mut() {
                     if let Some((w, h, pixels)) = run.session.bridge.take_frame() {
-                        let img = egui::ColorImage::from_rgba_unmultiplied(
+                        // Engine frames are always opaque (alpha 255), so the
+                        // premultiplied constructor is a straight byte copy
+                        // instead of per-pixel alpha scaling.
+                        let img = egui::ColorImage::from_rgba_premultiplied(
                             [w as usize, h as usize],
                             &pixels,
                         );
+                        krkr_core::render::wgpu_ctx::recycle_frame_buffer(pixels);
                         match &mut run.texture {
                             Some(tex) => tex.set(img, TextureOptions::LINEAR),
                             None => {

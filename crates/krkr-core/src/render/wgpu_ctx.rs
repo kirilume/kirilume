@@ -49,6 +49,40 @@ pub struct WgpuHost {
     sampler: wgpu::Sampler,
     state: Mutex<SurfaceState>,
     window: Option<Arc<Window>>,
+    /// Reusable GPU staging buffer for [`Self::read_frame`] (size, buffer).
+    /// Reusing it avoids a fresh mapped allocation on every readback.
+    readback: Mutex<Option<(u64, wgpu::Buffer)>>,
+}
+
+/// Pool of CPU frame buffers returned by [`recycle_frame_buffer`].
+static FRAME_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+/// Take a frame buffer of exactly `need` bytes from the reuse pool (or a
+/// fresh allocation).
+fn take_frame_buf(need: usize) -> Vec<u8> {
+    let mut pool = FRAME_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = pool.iter().position(|b| b.len() == need) {
+        return pool.swap_remove(pos);
+    }
+    if let Some(pos) = pool.iter().position(|b| b.capacity() >= need) {
+        let mut b = pool.swap_remove(pos);
+        b.clear();
+        b.resize(need, 0);
+        return b;
+    }
+    vec![0u8; need]
+}
+
+/// Return a consumed RGBA frame buffer (e.g. after uploading it to the host
+/// UI) so the next readback can reuse its allocation.
+pub fn recycle_frame_buffer(buf: Vec<u8>) {
+    if buf.capacity() < (1 << 20) {
+        return;
+    }
+    let mut pool = FRAME_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < 4 {
+        pool.push(buf);
+    }
 }
 
 fn choose_surface_format(caps: &wgpu::SurfaceCapabilities) -> Option<wgpu::TextureFormat> {
@@ -336,6 +370,7 @@ impl WgpuHost {
                 present_bg: None,
             }),
             window,
+            readback: Mutex::new(None),
         })
     }
 
@@ -561,6 +596,23 @@ impl WgpuHost {
         }
         let unpadded = (w * 4) as usize;
         let padded = (unpadded + 255) & !255;
+        #[cfg(not(target_arch = "wasm32"))]
+        let buffer = {
+            let need = (padded * h as usize) as u64;
+            let mut guard = self.readback.lock().unwrap_or_else(|e| e.into_inner());
+            let reuse = matches!(guard.as_ref(), Some((cap, _)) if *cap >= need);
+            if !reuse {
+                let b = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("krkr-readback"),
+                    size: need.max(1),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                *guard = Some((need.max(1), b));
+            }
+            guard.as_ref().map(|(_, b)| b.clone()).expect("readback buffer")
+        };
+        #[cfg(target_arch = "wasm32")]
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("krkr-readback"),
             size: (padded * h as usize) as u64,
@@ -597,14 +649,27 @@ impl WgpuHost {
         let slice = buffer.slice(..);
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let started = std::time::Instant::now();
             let (tx, rx) = std::sync::mpsc::channel();
             slice.map_async(wgpu::MapMode::Read, move |r| {
                 let _ = tx.send(r);
             });
-            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-            match rx.recv() {
-                Ok(Ok(())) => {}
-                _ => return None,
+            // Poll instead of the blocking wait: on Android the blocking
+            // wait adds several milliseconds of latency before the callback
+            // is observed.
+            loop {
+                let _ = self.device.poll(wgpu::PollType::Poll);
+                match rx.try_recv() {
+                    Ok(Ok(())) => break,
+                    Ok(Err(_)) => return None,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        if started.elapsed() > std::time::Duration::from_secs(5) {
+                            return None;
+                        }
+                        std::thread::yield_now();
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+                }
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -644,10 +709,15 @@ impl WgpuHost {
             }
         }
         let data = slice.get_mapped_range();
-        let mut out = Vec::with_capacity(unpadded * h as usize);
-        for y in 0..h as usize {
-            let row = &data[y * padded..y * padded + unpadded];
-            out.extend_from_slice(row);
+        let total = unpadded * h as usize;
+        let mut out = take_frame_buf(total);
+        if unpadded == padded {
+            out.copy_from_slice(&data[..total]);
+        } else {
+            for y in 0..h as usize {
+                let row = &data[y * padded..y * padded + unpadded];
+                out[y * unpadded..(y + 1) * unpadded].copy_from_slice(row);
+            }
         }
         drop(data);
         buffer.unmap();
