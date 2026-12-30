@@ -33,12 +33,6 @@ impl MountedArchive {
         }
     }
 
-    fn find_name(&self, name: &str) -> Option<String> {
-        match self {
-            MountedArchive::Xp3(a) => a.find(name).map(|e| e.name.clone()),
-            MountedArchive::Custom(b) => b.find(name),
-        }
-    }
 }
 
 struct ArchiveMount {
@@ -67,6 +61,27 @@ enum AutoEntry {
     ArchivePrefix { mount: usize, prefix: String },
 }
 
+/// Snapshot of the auto-path entries that can currently match a lookup: a
+/// directory entry is kept only when its local directory exists or an archive
+/// mount covers the prefix, and an archive-prefix entry only when its mount
+/// covers the prefix. Games add hundreds of auto paths, so scanning the full
+/// list on every miss is costly; the snapshot is rebuilt lazily and dropped
+/// whenever the auto-path list, mounts or caches are invalidated.
+enum PlannedAuto {
+    Dir {
+        prefix: String,
+        prefix_lower: String,
+        local: bool,
+        mounts: Rc<Vec<usize>>,
+    },
+    Archive(usize),
+    ArchivePrefix {
+        mount: usize,
+        prefix: String,
+        prefix_lower: String,
+    },
+}
+
 pub struct StorageManager {
     pub base_dir: PathBuf,
     pub base_dir_str: String,
@@ -91,6 +106,18 @@ pub struct StorageManager {
     /// Cache of directory auto-path prefixes to the mounts that contain them,
     /// avoiding a scan of every archive mount for impossible prefixes.
     dir_mount_cache: RefCell<HashMap<String, Rc<Vec<usize>>>>,
+    /// Lazily built snapshot of the active auto-path entries.
+    auto_plan: RefCell<Option<Rc<Vec<PlannedAuto>>>>,
+    /// Per-parent-directory filter of `auto_plan` entries that can match in
+    /// some archive mount (keyed by lowercased parent directory of the lookup).
+    dir_plan_cache: RefCell<HashMap<String, Rc<Vec<usize>>>>,
+    /// Cached loose-file directory listings (parent directory -> file names),
+    /// so probing for absent loose files does not hit the filesystem each time.
+    local_list_cache: RefCell<HashMap<String, Rc<Vec<String>>>>,
+    /// Decoded-image memo keyed by resolved storage name (repeated layer loads
+    /// of the same graphic reuse the decode), plus its total pixel bytes.
+    image_cache: RefCell<HashMap<String, Rc<crate::media::image::ImageRgba>>>,
+    image_cache_bytes: RefCell<usize>,
     /// Parsed PSB files addressed by the `psb://` storage media.
     psb_cache: RefCell<HashMap<String, std::rc::Rc<crate::filesystem::psbfile::PsbFileData>>>,
     /// Archive format handlers registered by plugins (ZIP/TAR/...).
@@ -216,6 +243,11 @@ impl StorageManager {
             resolve_misses: RefCell::new(HashSet::new()),
             resolve_hits: RefCell::new(HashMap::new()),
             dir_mount_cache: RefCell::new(HashMap::new()),
+            auto_plan: RefCell::new(None),
+            dir_plan_cache: RefCell::new(HashMap::new()),
+            local_list_cache: RefCell::new(HashMap::new()),
+            image_cache: RefCell::new(HashMap::new()),
+            image_cache_bytes: RefCell::new(0),
             psb_cache: RefCell::new(HashMap::new()),
             archive_formats: Vec::new(),
             image_decoders: Vec::new(),
@@ -343,6 +375,36 @@ impl StorageManager {
         decode_image_bytes_fallback(bytes)
     }
 
+    /// Decode an image, reusing the cached decode when the same resolved
+    /// storage name was decoded before. Returns a shared handle; callers that
+    /// modify pixels clone it first.
+    pub fn decode_image_cached(
+        &self,
+        key: &str,
+        bytes: &[u8],
+    ) -> Result<std::rc::Rc<crate::media::image::ImageRgba>, String> {
+        if let Some(img) = self.image_cache.borrow().get(key) {
+            return Ok(img.clone());
+        }
+        let img = std::rc::Rc::new(self.decode_image_bytes(bytes)?);
+        let px_bytes = img.pixels.len();
+        // Cap the memo at 48 MiB of pixel data; clearing wholesale keeps the
+        // bookkeeping trivial while bounding memory.
+        const CAP: usize = 48 * 1024 * 1024;
+        let mut cache = self.image_cache.borrow_mut();
+        let mut total = *self.image_cache_bytes.borrow();
+        if px_bytes <= CAP / 2 {
+            if total + px_bytes > CAP {
+                cache.clear();
+                total = 0;
+            }
+            cache.insert(key.to_string(), img.clone());
+            total += px_bytes;
+            *self.image_cache_bytes.borrow_mut() = total;
+        }
+        Ok(img)
+    }
+
     fn mount_archive_file(
         &mut self,
         name: &str,
@@ -381,6 +443,8 @@ impl StorageManager {
         self.resolve_misses.get_mut().clear();
         self.resolve_hits.get_mut().clear();
         self.dir_mount_cache.get_mut().clear();
+        self.auto_plan.get_mut().take();
+        self.local_list_cache.get_mut().clear();
         self.mounts.push(ArchiveMount {
             archive_path: name.to_string(),
             prefix: prefix.to_string(),
@@ -389,18 +453,120 @@ impl StorageManager {
         Ok(idx)
     }
 
-    fn find_in_mount(&self, mount: usize, rel: &str) -> Option<String> {
-        let m = self.mounts.get(mount)?;
-        m.archive.find_name(rel)
-    }
-
-    fn find_in_any_mount(&self, rel: &str) -> Option<(usize, String)> {
-        for mount in 0..self.mounts.len() {
-            if let Some(entry_name) = self.mounts[mount].archive.find_name(rel) {
-                return Some((mount, entry_name));
+    fn auto_plan(&self) -> Rc<Vec<PlannedAuto>> {
+        let cached = self.auto_plan.borrow().clone();
+        if let Some(plan) = cached {
+            return plan;
+        }
+        let mut plan = Vec::new();
+        for ap in self.auto_paths.iter() {
+            match ap {
+                AutoEntry::Dir(prefix) => {
+                    let local = self.local_dir_exists(prefix);
+                    let mounts = self.prefix_archive_mounts(prefix);
+                    if local || !mounts.is_empty() {
+                        let mut stack = [0u8; 256];
+                        let mut scratch = String::new();
+                        let prefix_lower =
+                            crate::filesystem::archive::lower_key(prefix, &mut stack, &mut scratch)
+                                .to_string();
+                        plan.push(PlannedAuto::Dir {
+                            prefix: prefix.clone(),
+                            prefix_lower,
+                            local,
+                            mounts,
+                        });
+                    }
+                }
+                AutoEntry::Archive(mount) => plan.push(PlannedAuto::Archive(*mount)),
+                AutoEntry::ArchivePrefix { mount, prefix } => {
+                    if self.prefix_archive_mounts(prefix).contains(mount) {
+                        let mut stack = [0u8; 256];
+                        let mut scratch = String::new();
+                        let prefix_lower =
+                            crate::filesystem::archive::lower_key(prefix, &mut stack, &mut scratch)
+                                .to_string();
+                        plan.push(PlannedAuto::ArchivePrefix {
+                            mount: *mount,
+                            prefix: prefix.clone(),
+                            prefix_lower,
+                        });
+                    }
+                }
             }
         }
-        None
+        let rc = Rc::new(plan);
+        *self.auto_plan.borrow_mut() = Some(rc.clone());
+        self.dir_plan_cache.borrow_mut().clear();
+        rc
+    }
+
+    /// Indices into `plan` of the auto-path entries that can possibly match a
+    /// lookup whose parent directory (lowercased, relative to the archive
+    /// root) is `parent_lower`. An Xp3 archive can only contain the candidate
+    /// when it has an entry under the corresponding directory prefix.
+    fn plan_candidates(
+        &self,
+        plan: &Rc<Vec<PlannedAuto>>,
+        parent_lower: &str,
+    ) -> Rc<Vec<usize>> {
+        if let Some(v) = self.dir_plan_cache.borrow().get(parent_lower) {
+            return v.clone();
+        }
+        let mut dir_key = String::with_capacity(parent_lower.len() + 1);
+        if !parent_lower.is_empty() {
+            dir_key.push_str(parent_lower);
+            dir_key.push('/');
+        }
+        let mut out = Vec::new();
+        for (i, ap) in plan.iter().enumerate() {
+            let keep = match ap {
+                PlannedAuto::Dir {
+                    prefix_lower,
+                    local,
+                    mounts,
+                    ..
+                } => {
+                    *local
+                        || mounts.iter().any(|&m| match &self.mounts[m].archive {
+                            MountedArchive::Xp3(a) => {
+                                let mut k = String::with_capacity(prefix_lower.len() + dir_key.len());
+                                k.push_str(prefix_lower);
+                                k.push_str(&dir_key);
+                                a.has_dir_prefix_lower(&k)
+                            }
+                            MountedArchive::Custom(_) => true,
+                        })
+                }
+                PlannedAuto::Archive(m) => match &self.mounts[*m].archive {
+                    MountedArchive::Xp3(a) => {
+                        dir_key.is_empty() || a.has_dir_prefix_lower(&dir_key)
+                    }
+                    MountedArchive::Custom(_) => true,
+                },
+                PlannedAuto::ArchivePrefix {
+                    mount,
+                    prefix_lower,
+                    ..
+                } => match &self.mounts[*mount].archive {
+                    MountedArchive::Xp3(a) => {
+                        let mut k = String::with_capacity(prefix_lower.len() + dir_key.len());
+                        k.push_str(prefix_lower);
+                        k.push_str(&dir_key);
+                        a.has_dir_prefix_lower(&k)
+                    }
+                    MountedArchive::Custom(_) => true,
+                },
+            };
+            if keep {
+                out.push(i);
+            }
+        }
+        let rc = Rc::new(out);
+        self.dir_plan_cache
+            .borrow_mut()
+            .insert(parent_lower.to_string(), rc.clone());
+        rc
     }
 
     /// Mounts that may contain entries under `prefix` (a directory prefix
@@ -455,6 +621,10 @@ impl StorageManager {
         self.resolve_misses.get_mut().clear();
         self.resolve_hits.get_mut().clear();
         self.dir_mount_cache.get_mut().clear();
+        self.auto_plan.get_mut().take();
+        self.local_list_cache.get_mut().clear();
+        self.image_cache.get_mut().clear();
+        *self.image_cache_bytes.get_mut() = 0;
         self.psb_cache.get_mut().clear();
     }
 
@@ -529,8 +699,39 @@ impl StorageManager {
         Cow::Owned(out)
     }
 
+    /// Loose files in `parent` (relative to the base directory, "" for the
+    /// base directory itself), cached until the storage caches are invalidated.
+    fn local_listing(&self, parent: &str) -> Rc<Vec<String>> {
+        if let Some(v) = self.local_list_cache.borrow().get(parent) {
+            return v.clone();
+        }
+        let dir = if parent.is_empty() {
+            self.base_dir.clone()
+        } else {
+            self.base_dir.join(parent)
+        };
+        let names = Rc::new(self.vfs.list_dir(&dir).unwrap_or_default());
+        self.local_list_cache
+            .borrow_mut()
+            .insert(parent.to_string(), names.clone());
+        names
+    }
+
     fn local_candidate(&self, rel: &str) -> Option<PathBuf> {
         if rel.is_empty() {
+            return None;
+        }
+        let (parent, file) = match rel.rfind('/') {
+            Some(i) => (&rel[..i], &rel[i + 1..]),
+            None => ("", rel),
+        };
+        if file.is_empty() {
+            return None;
+        }
+        let names = self.local_listing(parent);
+        let listed = names.iter().any(|n| n == file)
+            || (cfg!(windows) && names.iter().any(|n| n.eq_ignore_ascii_case(file)));
+        if !listed {
             return None;
         }
         let p = self.base_dir.join(rel);
@@ -637,6 +838,10 @@ impl StorageManager {
         if self.resolve_misses.borrow().contains(name) {
             return None;
         }
+        self.resolve_uncached_inner(name)
+    }
+
+    fn resolve_uncached_inner(&self, name: &str) -> Option<Found> {
         if let Some(inner) = Self::strip_lzfs(name) {
             return self.resolve(inner);
         }
@@ -702,17 +907,43 @@ impl StorageManager {
             }
         }
         let rel = self.strip_base_cow(&name_slash);
+        let rel_ref: &str = rel.as_ref();
+        let basename = rel_ref.rsplit('/').next().unwrap_or(rel_ref);
+        let mut stack = [0u8; 256];
+        let mut scratch = String::new();
+        let rel_lower = crate::filesystem::archive::lower_key(rel_ref, &mut stack, &mut scratch);
+        let mut base_stack = [0u8; 256];
+        let mut base_scratch = String::new();
+        let basename_lower = if basename != rel_ref {
+            crate::filesystem::archive::lower_key(basename, &mut base_stack, &mut base_scratch)
+        } else {
+            rel_lower
+        };
+        let mut parent_stack = [0u8; 256];
+        let mut parent_scratch = String::new();
+        let parent_lower = match rel_ref.rfind('/') {
+            Some(pos) => crate::filesystem::archive::lower_key(
+                &rel_ref[..pos],
+                &mut parent_stack,
+                &mut parent_scratch,
+            ),
+            None => "",
+        };
+        let mut key_buf = String::new();
         // Later-added auto paths have higher priority.
-        for ap in self.auto_paths.iter().rev() {
+        let plan = self.auto_plan();
+        let candidates = self.plan_candidates(&plan, parent_lower);
+        for &pi in candidates.iter().rev() {
+            let ap = &plan[pi];
             match ap {
-                AutoEntry::Dir(prefix) => {
-                    let local = self.local_dir_exists(prefix);
-                    let mounts = self.prefix_archive_mounts(prefix);
-                    if !local && mounts.is_empty() {
-                        continue;
-                    }
-                    let cand = format!("{}{}", prefix, rel);
-                    if local {
+                PlannedAuto::Dir {
+                    prefix,
+                    prefix_lower,
+                    local,
+                    mounts,
+                } => {
+                    if *local {
+                        let cand = format!("{}{}", prefix, rel_ref);
                         if let Some(p) = self.local_candidate(&cand) {
                             return Some(Found {
                                 placed: cand,
@@ -720,9 +951,23 @@ impl StorageManager {
                             });
                         }
                     }
+                    if mounts.is_empty() {
+                        continue;
+                    }
+                    key_buf.clear();
+                    key_buf.push_str(prefix_lower);
+                    key_buf.push_str(rel_lower);
                     for &mount in mounts.iter() {
-                        if let Some(entry_name) = self.find_in_mount(mount, &cand) {
-                            let placed = format!("{}>{}", self.mounts[mount].archive_path, cand);
+                        let entry = match &self.mounts[mount].archive {
+                            MountedArchive::Xp3(a) => a.find_lower(&key_buf).map(|e| e.name.clone()),
+                            MountedArchive::Custom(b) => {
+                                let cand = format!("{}{}", prefix, rel_ref);
+                                b.find(&cand)
+                            }
+                        };
+                        if let Some(entry_name) = entry {
+                            let placed =
+                                format!("{}>{}{}", self.mounts[mount].archive_path, prefix, rel_ref);
                             return Some(Found {
                                 location: Location::Archive {
                                     mount,
@@ -733,9 +978,13 @@ impl StorageManager {
                         }
                     }
                 }
-                AutoEntry::Archive(mount) => {
-                    if let Some(entry_name) = self.find_in_mount(*mount, &rel) {
-                        let placed = format!("{}>{}", self.mounts[*mount].archive_path, rel);
+                PlannedAuto::Archive(mount) => {
+                    let entry = match &self.mounts[*mount].archive {
+                        MountedArchive::Xp3(a) => a.find_lower(rel_lower).map(|e| e.name.clone()),
+                        MountedArchive::Custom(b) => b.find(rel_ref),
+                    };
+                    if let Some(entry_name) = entry {
+                        let placed = format!("{}>{}", self.mounts[*mount].archive_path, rel_ref);
                         return Some(Found {
                             location: Location::Archive {
                                 mount: *mount,
@@ -745,19 +994,38 @@ impl StorageManager {
                         });
                     }
                 }
-                AutoEntry::ArchivePrefix { mount, prefix } => {
-                    if !self.prefix_archive_mounts(prefix).contains(mount) {
-                        continue;
-                    }
-                    let basename = rel.rsplit('/').next().unwrap_or(rel.as_ref());
-                    let cand = format!("{}{}", prefix, rel);
-                    let mut hit = self
-                        .find_in_mount(*mount, &cand)
-                        .map(|entry_name| (entry_name, cand));
-                    if hit.is_none() && basename != rel.as_ref() {
-                        let cand = format!("{}{}", prefix, basename);
-                        if let Some(entry_name) = self.find_in_mount(*mount, &cand) {
-                            hit = Some((entry_name, cand));
+                PlannedAuto::ArchivePrefix {
+                    mount,
+                    prefix,
+                    prefix_lower,
+                } => {
+                    let mut hit: Option<(String, String)> = None;
+                    key_buf.clear();
+                    key_buf.push_str(prefix_lower);
+                    key_buf.push_str(rel_lower);
+                    match &self.mounts[*mount].archive {
+                        MountedArchive::Xp3(a) => {
+                            if let Some(e) = a.find_lower(&key_buf) {
+                                hit = Some((e.name.clone(), format!("{}{}", prefix, rel_ref)));
+                            } else if basename != rel_ref {
+                                key_buf.clear();
+                                key_buf.push_str(prefix_lower);
+                                key_buf.push_str(basename_lower);
+                                if let Some(e) = a.find_lower(&key_buf) {
+                                    hit = Some((e.name.clone(), format!("{}{}", prefix, basename)));
+                                }
+                            }
+                        }
+                        MountedArchive::Custom(b) => {
+                            let cand = format!("{}{}", prefix, rel_ref);
+                            if let Some(entry_name) = b.find(&cand) {
+                                hit = Some((entry_name, cand));
+                            } else if basename != rel_ref {
+                                let cand = format!("{}{}", prefix, basename);
+                                if let Some(entry_name) = b.find(&cand) {
+                                    hit = Some((entry_name, cand));
+                                }
+                            }
                         }
                     }
                     if let Some((entry_name, cand)) = hit {
@@ -774,22 +1042,28 @@ impl StorageManager {
             }
         }
         if self.local_dir_exists("") {
-            if let Some(p) = self.local_candidate(&rel) {
+            if let Some(p) = self.local_candidate(rel_ref) {
                 return Some(Found {
-                    placed: rel.to_string(),
+                    placed: rel_ref.to_string(),
                     location: Location::Local(p),
                 });
             }
         }
-        if let Some((mount, entry_name)) = self.find_in_any_mount(&rel) {
-            let placed = format!("{}>{}", self.mounts[mount].archive_path, rel);
-            return Some(Found {
-                location: Location::Archive {
-                    mount,
-                    name: entry_name,
-                },
-                placed,
-            });
+        for mount in 0..self.mounts.len() {
+            let entry = match &self.mounts[mount].archive {
+                MountedArchive::Xp3(a) => a.find_lower(rel_lower).map(|e| e.name.clone()),
+                MountedArchive::Custom(b) => b.find(rel_ref),
+            };
+            if let Some(entry_name) = entry {
+                let placed = format!("{}>{}", self.mounts[mount].archive_path, rel_ref);
+                return Some(Found {
+                    location: Location::Archive {
+                        mount,
+                        name: entry_name,
+                    },
+                    placed,
+                });
+            }
         }
         {
             let mut misses = self.resolve_misses.borrow_mut();
@@ -911,18 +1185,29 @@ impl StorageManager {
         }
     }
 
-    pub fn delete_local(&self, name: &str) -> bool {
+    /// Drop the lookup and decode caches (called before and after filesystem
+    /// mutations so neither stale misses nor stale directory listings survive).
+    fn invalidate_lookup_caches(&self) {
         self.resolve_misses.borrow_mut().clear();
         self.resolve_hits.borrow_mut().clear();
-        match self.local_accessible_path(name) {
+        self.auto_plan.borrow_mut().take();
+        self.local_list_cache.borrow_mut().clear();
+        self.image_cache.borrow_mut().clear();
+        *self.image_cache_bytes.borrow_mut() = 0;
+    }
+
+    pub fn delete_local(&self, name: &str) -> bool {
+        self.invalidate_lookup_caches();
+        let removed = match self.local_accessible_path(name) {
             Some(p) => self.vfs.remove_file(&p).is_ok(),
             None => false,
-        }
+        };
+        self.invalidate_lookup_caches();
+        removed
     }
 
     pub fn copy_local(&self, from: &str, to: &str) -> bool {
-        self.resolve_misses.borrow_mut().clear();
-        self.resolve_hits.borrow_mut().clear();
+        self.invalidate_lookup_caches();
         let Some(src) = self.local_accessible_path(from) else {
             return false;
         };
@@ -931,12 +1216,13 @@ impl StorageManager {
         if let Some(parent) = dest.parent() {
             let _ = self.vfs.create_dir_all(parent);
         }
-        self.vfs.copy(&src, &dest).is_ok()
+        let ok = self.vfs.copy(&src, &dest).is_ok();
+        self.invalidate_lookup_caches();
+        ok
     }
 
     pub fn move_local(&self, from: &str, to: &str) -> bool {
-        self.resolve_misses.borrow_mut().clear();
-        self.resolve_hits.borrow_mut().clear();
+        self.invalidate_lookup_caches();
         let Some(src) = self.local_accessible_path(from) else {
             return false;
         };
@@ -945,12 +1231,14 @@ impl StorageManager {
         if let Some(parent) = dest.parent() {
             let _ = self.vfs.create_dir_all(parent);
         }
-        if self.vfs.copy(&src, &dest).is_ok() {
+        let ok = if self.vfs.copy(&src, &dest).is_ok() {
             let _ = self.vfs.remove_file(&src);
             true
         } else {
             false
-        }
+        };
+        self.invalidate_lookup_caches();
+        ok
     }
 
     /// Write a local storage file (relative to the game directory). Archives
@@ -967,11 +1255,13 @@ impl StorageManager {
                 .create_dir_all(parent)
                 .map_err(|e| format!("cannot create directory {}: {}", parent.display(), e))?;
         }
-        self.resolve_misses.borrow_mut().clear();
-        self.resolve_hits.borrow_mut().clear();
-        self.vfs
+        self.invalidate_lookup_caches();
+        let r = self
+            .vfs
             .write(&p, data)
-            .map_err(|e| format!("cannot write {}: {}", p.display(), e))
+            .map_err(|e| format!("cannot write {}: {}", p.display(), e));
+        self.invalidate_lookup_caches();
+        r
     }
 
     /// Write a text storage file using the original `tTVPTextWriteStream`
@@ -1042,6 +1332,10 @@ impl StorageManager {
     pub fn add_auto_path(&mut self, path: &str) {
         self.resolve_misses.get_mut().clear();
         self.resolve_hits.get_mut().clear();
+        self.auto_plan.get_mut().take();
+        self.local_list_cache.get_mut().clear();
+        self.image_cache.get_mut().clear();
+        *self.image_cache_bytes.get_mut() = 0;
         let p = to_slash(path.trim());
         if p.is_empty() {
             return;
@@ -1118,6 +1412,10 @@ impl StorageManager {
     pub fn remove_auto_path(&mut self, path: &str) {
         self.resolve_misses.get_mut().clear();
         self.resolve_hits.get_mut().clear();
+        self.auto_plan.get_mut().take();
+        self.local_list_cache.get_mut().clear();
+        self.image_cache.get_mut().clear();
+        *self.image_cache_bytes.get_mut() = 0;
         let p = to_slash(path.trim());
         let rel = self.strip_base(&p);
         let single_spec = p.strip_suffix('>').unwrap_or(&p).to_string();

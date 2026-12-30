@@ -763,6 +763,8 @@ impl EmbeddedGame {
             let mut roots = Vec::new();
             host.borrow_mut().collect_gc_roots(&self.vm, &mut roots);
             self.vm.collect_garbage(&roots);
+            // A full collection already reclaimed every unreachable Timer.
+            host.borrow_mut().timer_gc_requested = false;
             self.gc_last_len = self.vm.arena.len();
             self.gc_last_collect = Instant::now();
         }

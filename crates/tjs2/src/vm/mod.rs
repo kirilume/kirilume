@@ -344,6 +344,21 @@ pub(crate) struct MemberHit {
     pub(crate) from_class: bool,
 }
 
+/// True when `id` (slot index + generation) is set in the dense GC mark table.
+#[inline]
+fn gc_marked(marks: &[u32], id: ObjId) -> bool {
+    let i = id.index as usize;
+    i < marks.len() && marks[i] == id.generation
+}
+
+/// Queue `id` for marking unless it is already marked.
+#[inline]
+fn gc_push(work: &mut Vec<ObjId>, marks: &[u32], id: ObjId) {
+    if !gc_marked(marks, id) {
+        work.push(id);
+    }
+}
+
 impl Vm {
     pub fn new(program: Program) -> Self {
         let mut arena = Arena::new();
@@ -506,6 +521,7 @@ impl Vm {
     }
 
     /// Mark-and-sweep collection of unreachable arena objects.
+    /// (Marked set is a dense generation table indexed by arena slot.)
     ///
     /// `extra_roots` must contain every object referenced from engine state
     /// outside the VM (host lists, pending events, native state tracers).
@@ -514,8 +530,8 @@ impl Vm {
         if !self.can_collect_gc() {
             return 0;
         }
-        let mut marked: HashSet<ObjId> = HashSet::new();
-        let mut work: Vec<ObjId> = Vec::new();
+        let mut marks: Vec<u32> = vec![0u32; self.arena.slot_count()];
+        let mut work: Vec<ObjId> = Vec::with_capacity(self.arena.len());
         work.push(self.globals);
         work.extend(self.native_classes.values().copied());
         work.extend_from_slice(&self.current_this);
@@ -534,28 +550,29 @@ impl Vm {
         work.extend_from_slice(extra_roots);
 
         while let Some(id) = work.pop() {
-            if !marked.insert(id) {
+            if gc_marked(&marks, id) {
                 continue;
             }
             let Some(o) = self.arena.get(id) else {
                 continue;
             };
+            marks[id.index as usize] = id.generation;
             if let Some(meta) = o.meta {
-                work.push(meta);
+                gc_push(&mut work, &marks, meta);
             }
             for slot in o.props.values() {
                 match slot {
                     PropSlot::Data(v) => {
                         if let Value::Object(id) = v {
-                            work.push(*id);
+                            gc_push(&mut work, &marks, *id);
                         }
                     }
                     PropSlot::Accessor { get, set, .. } => {
                         if let Some(AccessorGetter::Script(g)) = get {
-                            work.push(*g);
+                            gc_push(&mut work, &marks, *g);
                         }
                         if let Some(AccessorSetter::Script(s)) = set {
-                            work.push(*s);
+                            gc_push(&mut work, &marks, *s);
                         }
                     }
                     _ => {}
@@ -564,20 +581,20 @@ impl Vm {
             if let Some(cache) = &o.bound {
                 for (_, v) in cache.iter() {
                     if let Value::Object(id) = v {
-                        work.push(*id);
+                        gc_push(&mut work, &marks, *id);
                     }
                 }
             }
             match &o.data {
                 ObjectData::Closure(fo) => {
                     if let Some(t) = fo.this_obj {
-                        work.push(t);
+                        gc_push(&mut work, &marks, t);
                     }
                     if let Some(s) = fo.super_class {
-                        work.push(s);
+                        gc_push(&mut work, &marks, s);
                     }
                     if let Some(c) = fo.canonical {
-                        work.push(c);
+                        gc_push(&mut work, &marks, c);
                     }
                     if let FunctionCode::Legacy(ctx) = &fo.code {
                         ctx.gc_children(&mut work);
@@ -585,27 +602,29 @@ impl Vm {
                 }
                 ObjectData::Class(cd) => {
                     if let Some(t) = cd.this_obj {
-                        work.push(t);
+                        gc_push(&mut work, &marks, t);
                     }
                     if let Some(c) = cd.canonical {
-                        work.push(c);
+                        gc_push(&mut work, &marks, c);
                     }
-                    work.extend(cd.bases.iter().copied());
+                    for &b in cd.bases.iter() {
+                        gc_push(&mut work, &marks, b);
+                    }
                     if let Some(b) = cd.base_init {
-                        work.push(b);
+                        gc_push(&mut work, &marks, b);
                     }
                     if let Some(init) = cd.init {
-                        work.push(init);
+                        gc_push(&mut work, &marks, init);
                     }
                     if let Some(ctor) = &cd.ctor {
                         if let Some(t) = ctor.this_obj {
-                            work.push(t);
+                            gc_push(&mut work, &marks, t);
                         }
                         if let Some(s) = ctor.super_class {
-                            work.push(s);
+                            gc_push(&mut work, &marks, s);
                         }
                         if let Some(c) = ctor.canonical {
-                            work.push(c);
+                            gc_push(&mut work, &marks, c);
                         }
                         if let FunctionCode::Legacy(ctx) = &ctor.code {
                             ctx.gc_children(&mut work);
@@ -614,7 +633,7 @@ impl Vm {
                 }
                 ObjectData::NativeFunction { this_obj, .. } => {
                     if let Some(t) = this_obj {
-                        work.push(*t);
+                        gc_push(&mut work, &marks, *t);
                     }
                 }
                 ObjectData::Native(store) => {
@@ -627,7 +646,7 @@ impl Vm {
         let dead: Vec<ObjId> = self
             .arena
             .iter()
-            .filter(|(id, _)| !marked.contains(id))
+            .filter(|(id, _)| !gc_marked(&marks, *id))
             .map(|(id, _)| id)
             .collect();
         let n = dead.len();
@@ -655,13 +674,13 @@ impl Vm {
         }
         self.arena.compact();
         if let Some(id) = self.last_regexp {
-            if !marked.contains(&id) {
+            if !gc_marked(&marks, id) {
                 self.last_regexp = None;
             }
         }
-        self.call_missing.retain(|id| marked.contains(id));
-        self.missing_busy.retain(|id| marked.contains(id));
-        self.hidden_props.retain(|(id, _)| marked.contains(id));
+        self.call_missing.retain(|id| gc_marked(&marks, *id));
+        self.missing_busy.retain(|id| gc_marked(&marks, *id));
+        self.hidden_props.retain(|(id, _)| gc_marked(&marks, *id));
         n
     }
 

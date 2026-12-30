@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 mod opus;
-mod symphonia_decode;
+pub(crate) mod symphonia_decode;
 mod tcwf;
 
 /// Decoded PCM buffer (interleaved `f32` samples).

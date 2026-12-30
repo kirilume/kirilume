@@ -23,6 +23,9 @@ pub struct FadeState {
     pub next_beat: i64,
 }
 
+pub type PendingPcmSlot =
+    Arc<std::sync::Mutex<Option<Result<crate::media::audio::Pcm16Buffer, String>>>>;
+
 #[derive(Clone)]
 pub struct WaveSoundBufferState {
     pub action_owner: Value,
@@ -30,6 +33,10 @@ pub struct WaveSoundBufferState {
     pub storage: String,
     pub opened: bool,
     pub pcm: Option<Arc<Vec<i16>>>,
+    /// Background decode in progress for compressed audio (open returns
+    /// immediately; the PCM is installed by poll_audio once ready).
+    pub pending_pcm: Option<PendingPcmSlot>,
+    pub pending_play: bool,
     pub channels: i64,
     pub src_sample_rate: i64,
     pub total_frames: i64,
@@ -76,6 +83,8 @@ fn wsb_default_state() -> WaveSoundBufferState {
         storage: String::new(),
         opened: false,
         pcm: None,
+        pending_pcm: None,
+        pending_play: false,
         channels: 2,
         src_sample_rate: 44100,
         total_frames: 0,
@@ -315,6 +324,61 @@ fn wsb_open(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow>
             None => String::new(),
         }
     };
+    // Compressed audio is decoded on a background thread: the script call
+    // returns immediately (header probe only) and playback starts as soon as
+    // the PCM is ready (installed by poll_audio).
+    if let Some((sr, ch, total)) =
+        crate::media::audio::symphonia_decode::probe_compressed(&bytes, &ext)
+    {
+        let (labels, loop_start, loop_end) = match sli_text {
+            Some(t) => parse_sli(&t),
+            None => (Vec::new(), None, None),
+        };
+        let total_i = total as i64;
+        let slot: PendingPcmSlot = Arc::new(std::sync::Mutex::new(None));
+        let slot_bg = slot.clone();
+        let ext_bg = ext.clone();
+        let decoders = host_handle(vm)
+            .map(|h| h.borrow().storage.audio_decoders().to_vec())
+            .unwrap_or_default();
+        let _ = std::thread::Builder::new()
+            .name("krkr-audio-decode".to_string())
+            .spawn(move || {
+                let r = crate::media::audio::decode_builtin_audio(&bytes, &ext_bg)
+                    .or_else(|| {
+                        decoders
+                            .iter()
+                            .rev()
+                            .find_map(|d| d.decode(&bytes, &ext_bg))
+                    })
+                    .unwrap_or_else(|| Err("unknown audio format".to_string()));
+                let mut g = slot_bg.lock().unwrap_or_else(|e| e.into_inner());
+                *g = Some(r);
+            });
+        {
+            let st = vm.native_state_mut::<WaveSoundBufferState>(this)?;
+            st.storage = name;
+            st.pcm = None;
+            st.pending_pcm = Some(slot);
+            st.pending_play = false;
+            st.channels = ch as i64;
+            st.src_sample_rate = sr as i64;
+            st.total_frames = total_i;
+            st.frequency = sr as i64;
+            st.bits = 16;
+            st.opened = true;
+            st.labels = labels;
+            st.loop_start = loop_start.unwrap_or(0).clamp(0, total_i);
+            st.loop_end = loop_end.unwrap_or(total_i).clamp(0, total_i);
+            st.sample_position = 0;
+            st.last_sample_position = 0;
+            st.paused = false;
+            st.fade = None;
+            st.voice_id = None;
+        }
+        wsb_set_status(vm, this, "stop")?;
+        return Ok(Value::Void);
+    }
     let pcm = {
         let h = host_handle(vm).ok_or_else(|| TjsThrow::error("host not available"))?;
         let r = h.borrow().storage.decode_audio_i16(&bytes, &ext);
@@ -405,6 +469,8 @@ fn wsb_clear(vm: &mut Vm, this: ObjId) -> Result<(), TjsThrow> {
         st.opened = false;
         st.storage.clear();
         st.pcm = None;
+        st.pending_pcm = None;
+        st.pending_play = false;
         st.channels = 2;
         st.src_sample_rate = 44100;
         st.total_frames = 0;
@@ -462,16 +528,11 @@ fn wave_finalize(vm: &mut Vm, this: ObjId) {
     }
 }
 
-fn wsb_play(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
-    let opened = vm.native_state::<WaveSoundBufferState>(this)?.opened;
-    if !opened {
-        return Ok(Value::Void);
-    }
-    wsb_stop_voice(vm, this, false)?;
+fn wsb_start_voice(vm: &mut Vm, this: ObjId) -> Result<(), TjsThrow> {
     let voice = {
         let st = vm.native_state::<WaveSoundBufferState>(this)?;
         let Some(pcm) = st.pcm.clone() else {
-            return Ok(Value::Void);
+            return Ok(());
         };
         let total = st.total_frames.max(0);
         let start = if st.sample_position < 0 || st.sample_position >= total {
@@ -512,12 +573,34 @@ fn wsb_play(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow
         st.sample_position = start_pos;
         st.last_sample_position = start_pos;
     }
+    Ok(())
+}
+
+fn wsb_play(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
+    let (opened, waiting_decode) = {
+        let st = vm.native_state::<WaveSoundBufferState>(this)?;
+        (st.opened, st.pcm.is_none() && st.pending_pcm.is_some())
+    };
+    if !opened {
+        return Ok(Value::Void);
+    }
+    wsb_stop_voice(vm, this, false)?;
+    if waiting_decode {
+        vm.native_state_mut::<WaveSoundBufferState>(this)?
+            .pending_play = true;
+        wsb_set_status(vm, this, "play")?;
+        return Ok(Value::Void);
+    }
+    wsb_start_voice(vm, this)?;
     wsb_set_status(vm, this, "play")?;
     Ok(Value::Void)
 }
 
 fn wsb_stop(vm: &mut Vm, this: ObjId, _args: &[Value]) -> Result<Value, TjsThrow> {
     wsb_stop_voice(vm, this, true)?;
+    if let Ok(st) = vm.native_state_mut::<WaveSoundBufferState>(this) {
+        st.pending_play = false;
+    }
     let cur = vm.native_state::<WaveSoundBufferState>(this)?.status.clone();
     if cur == "play" {
         wsb_set_status(vm, this, "stop")?;
@@ -2012,6 +2095,57 @@ pub fn poll_audio(vm: &mut Vm, now: i64) -> Result<(), TjsThrow> {
 }
 
 fn poll_wsb(vm: &mut Vm, id: ObjId, now: i64) -> Result<(), TjsThrow> {
+    // Complete a background decode if it finished: install the PCM and start
+    // the voice if playback was requested while decoding.
+    let ready = match vm.native_state::<WaveSoundBufferState>(id) {
+        Ok(st) => st.pending_pcm.as_ref().and_then(|slot| {
+            slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+        }),
+        Err(_) => return Ok(()),
+    };
+    if let Some(result) = ready {
+        let want_play = {
+            let st = vm.native_state_mut::<WaveSoundBufferState>(id)?;
+            st.pending_pcm = None;
+            let want = st.pending_play;
+            st.pending_play = false;
+            match result {
+                Ok(pcm) => {
+                    if pcm.channels > 0 {
+                        st.channels = pcm.channels as i64;
+                    }
+                    if pcm.sample_rate > 0 {
+                        st.src_sample_rate = pcm.sample_rate as i64;
+                        st.frequency = pcm.sample_rate as i64;
+                    }
+                    let total = pcm.frames() as i64;
+                    st.total_frames = total;
+                    if st.loop_end <= 0 || st.loop_end > total {
+                        st.loop_end = total;
+                    }
+                    if st.loop_start < 0 {
+                        st.loop_start = 0;
+                    }
+                    if st.loop_start > st.loop_end {
+                        st.loop_start = st.loop_end;
+                    }
+                    st.pcm = Some(Arc::new(pcm.samples));
+                    want
+                }
+                Err(_) => {
+                    st.opened = false;
+                    want
+                }
+            }
+        };
+        if want_play {
+            if vm.native_state::<WaveSoundBufferState>(id)?.opened {
+                wsb_start_voice(vm, id)?;
+            } else {
+                wsb_set_status(vm, id, "stop")?;
+            }
+        }
+    }
     let voice_id = match vm.native_state::<WaveSoundBufferState>(id) {
         Ok(st) => st.voice_id,
         Err(_) => return Ok(()),

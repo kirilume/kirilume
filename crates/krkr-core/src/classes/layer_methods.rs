@@ -370,7 +370,37 @@ pub fn layer_load_images(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Val
     let name = arg_str(args, 0);
     let key = arg_num(args, 1, 0x1fffffff);
     let province = read_province_storage(vm, &name);
-    let mut img = load_graphic_with_mask(vm, &name)?;
+    // Read the image bytes once: they are needed for both the decode and the
+    // PNG placement chunks (previously the storage was read twice).
+    let (actual, data) = read_graphic_named(vm, &name)
+        .ok_or_else(|| TjsThrow::error(format!("storage '{}' was not found", name)))?;
+    // Repeated loads of the same graphic (shared UI parts) reuse the cached
+    // decode; the layer still gets its own copy of the pixels below.
+    let img_rc = match host_handle(vm) {
+        Some(h) => h.borrow().storage.decode_image_cached(&actual, &data),
+        None => decode_image_bytes(&data).map(std::rc::Rc::new),
+    }
+    .map_err(TjsThrow::error)?;
+    let mut img = (*img_rc).clone();
+    if let Some(mdata) = read_mask_storage(vm, &name) {
+        let mask = decode_image_host(vm, &mdata).map_err(TjsThrow::error)?;
+        if mask.width != img.width || mask.height != img.height {
+            return Err(TjsThrow::error("mask size mismatch"));
+        }
+        let n = (img.width as usize) * (img.height as usize);
+        for i in 0..n {
+            let o = i * 4;
+            let r = mask.pixels[o] as u32;
+            let g = mask.pixels[o + 1] as u32;
+            let b = mask.pixels[o + 2] as u32;
+            let gray = if r == g && g == b {
+                r
+            } else {
+                (r * 299 + g * 587 + b * 114) / 1000
+            };
+            img.pixels[o + 3] = gray.min(255) as u8;
+        }
+    }
     apply_color_key(&mut img, key);
     let w = img.width as i64;
     let h = img.height as i64;
@@ -411,8 +441,7 @@ pub fn layer_load_images(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Val
     // Photoshop trims layer images on export and records where they belong on
     // the document in the PNG oFFs/vpAg chunks; scripts (expression diff
     // loading) position the patch from these instead of the image origin.
-    let placement =
-        read_image_storage(vm, &name).and_then(|b| crate::media::image::png_placement(&b));
+    let placement = crate::media::image::png_placement(&data);
     let dict = tjs2::new_dictionary(vm);
     if let Value::Object(id) = dict {
         vm.put_prop(id, "width", Value::Integer(w));
@@ -2587,15 +2616,26 @@ pub fn layer_assign_images(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<V
     let Some(src) = args.first().and_then(|v| v.as_object()) else {
         return Err(TjsThrow::error("please specify a layer"));
     };
-    let src_state = vm.native_state::<LayerState>(src)?.clone();
+    let (pixels, iw, ih, has_prov, province, pw, ph) = {
+        let s = vm.native_state::<LayerState>(src)?;
+        (
+            s.pixels.clone(),
+            s.image_width,
+            s.image_height,
+            s.has_province,
+            s.province.clone(),
+            s.province_w,
+            s.province_h,
+        )
+    };
     let st = vm.native_state_mut::<LayerState>(this)?;
-    st.pixels = src_state.pixels;
-    st.image_width = src_state.image_width;
-    st.image_height = src_state.image_height;
-    st.has_province = src_state.has_province;
-    st.province = src_state.province;
-    st.province_w = src_state.province_w;
-    st.province_h = src_state.province_h;
+    st.pixels = pixels;
+    st.image_width = iw;
+    st.image_height = ih;
+    st.has_province = has_prov;
+    st.province = province;
+    st.province_w = pw;
+    st.province_h = ph;
     st.touch_image();
     if st.image_width > 0 && st.image_height > 0 {
         st.apply_image_size(st.image_width, st.image_height);

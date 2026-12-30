@@ -210,6 +210,22 @@ fn normalize_lower(name: &str) -> String {
     out
 }
 
+/// Normalize/lowercase `name` for archive index lookups using a stack buffer
+/// when possible; the returned `&str` borrows either `stack` or `scratch`.
+pub(crate) fn lower_key<'a>(
+    name: &str,
+    stack: &'a mut [u8; 256],
+    scratch: &'a mut String,
+) -> &'a str {
+    if let Some(len) = normalize_lower_into(name, stack) {
+        if let Ok(k) = std::str::from_utf8(&stack[..len]) {
+            return k;
+        }
+    }
+    *scratch = normalize_lower(name);
+    scratch.as_str()
+}
+
 fn read_u16(d: &[u8], off: usize) -> Option<u16> {
     let b = d.get(off..off + 2)?;
     Some(u16::from_le_bytes([b[0], b[1]]))
@@ -441,6 +457,12 @@ impl Xp3Archive {
         &self.entries
     }
 
+    /// True when at least one entry lives under the given normalized
+    /// (lowercased) directory prefix ending with '/'.
+    pub fn has_dir_prefix_lower(&self, prefix: &str) -> bool {
+        self.dir_prefixes.contains(prefix.as_bytes())
+    }
+
     /// True when at least one entry lives under the given directory prefix
     /// (prefix ends with '/', compared case-insensitively).
     pub fn has_dir_prefix(&self, prefix: &str) -> bool {
@@ -469,6 +491,13 @@ impl Xp3Archive {
                 self.lower_index.get(key.as_str()).copied()
             }
         }?;
+        self.entries.get(idx)
+    }
+
+    /// Look up an entry by an already normalized (lowercased) key, as produced
+    /// by `lower_key`.
+    pub fn find_lower(&self, key: &str) -> Option<&Xp3Entry> {
+        let idx = self.lower_index.get(key).copied()?;
         self.entries.get(idx)
     }
 

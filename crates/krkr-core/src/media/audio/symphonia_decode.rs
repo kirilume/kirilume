@@ -1,5 +1,5 @@
 //! Symphonia-based audio decoding for MP3/AAC/FLAC/Vorbis/MP4/WAV and other
-//! formats (former `wuffmpeg.dll` / `wuvorbis.dll` plugins).
+//! formats (former wuffmpeg.dll / wuvorbis.dll plugins).
 
 use std::io::{Cursor, Read};
 
@@ -39,6 +39,77 @@ impl MediaSource for MemorySource {
     }
 }
 
+/// Ogg Vorbis granule position of the last page == total PCM frames.
+fn ogg_total_frames(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() < 28 || &bytes[0..4] != b"OggS" {
+        return None;
+    }
+    let mut i = bytes.len() - 27;
+    let mut scanned = 0usize;
+    loop {
+        if &bytes[i..i + 4] == b"OggS" && bytes[i + 4] == 0 {
+            let granule = i64::from_le_bytes([
+                bytes[i + 6],
+                bytes[i + 7],
+                bytes[i + 8],
+                bytes[i + 9],
+                bytes[i + 10],
+                bytes[i + 11],
+                bytes[i + 12],
+                bytes[i + 13],
+            ]);
+            if granule >= 0 {
+                return Some(granule as u64);
+            }
+        }
+        if i == 0 || scanned >= 131072 {
+            return None;
+        }
+        i -= 1;
+        scanned += 1;
+    }
+}
+
+/// Header-only probe for compressed formats: returns (sample_rate, channels,
+/// total_frames) without decoding the audio stream.
+pub(crate) fn probe_compressed(bytes: &[u8], extension: &str) -> Option<(u32, usize, u64)> {
+    let ext = extension.trim_start_matches('.').to_ascii_lowercase();
+    if ext.is_empty() || ext == "wav" || ext == "pcm" {
+        return None;
+    }
+    let ogg_frames = ogg_total_frames(bytes);
+    let source = MemorySource {
+        inner: Cursor::new(bytes.to_vec()),
+    };
+    let source = MediaSourceStream::new(Box::new(source), Default::default());
+    let mut hint = Hint::new();
+    hint.with_extension(&ext);
+    if bytes.len() > 12 && &bytes[4..8] == b"ftyp" {
+        hint.with_extension("mp4");
+    }
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            source,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .ok()?;
+    let track = probed
+        .format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .or_else(|| probed.format.default_track())?;
+    let sample_rate = track.codec_params.sample_rate?;
+    let channels = track.codec_params.channels?.count();
+    if sample_rate == 0 || channels == 0 {
+        return None;
+    }
+    let total = ogg_frames.or(track.codec_params.n_frames).unwrap_or(0);
+    Some((sample_rate, channels, total))
+}
+
 pub(crate) fn decode_by_symphonia(
     bytes: &[u8],
     extension: &str,
@@ -66,10 +137,13 @@ pub(crate) fn decode_by_symphonia(
             &MetadataOptions::default(),
         )
         .ok()?;
-    Some(decode_probed(probed))
+    Some(decode_probed(probed, ogg_total_frames(bytes)))
 }
 
-fn decode_probed(probed: symphonia::core::probe::ProbeResult) -> Result<Pcm16Buffer, String> {
+fn decode_probed(
+    probed: symphonia::core::probe::ProbeResult,
+    total_frames_hint: Option<u64>,
+) -> Result<Pcm16Buffer, String> {
     let mut format = probed.format;
     let (track_id, codec_params) = {
         let track = format
@@ -86,6 +160,11 @@ fn decode_probed(probed: symphonia::core::probe::ProbeResult) -> Result<Pcm16Buf
     let mut sample_rate = codec_params.sample_rate.unwrap_or(0);
     let mut channels = codec_params.channels.map(|c| c.count()).unwrap_or(0);
     let mut samples: Vec<i16> = Vec::new();
+    let hint_frames = total_frames_hint.or(codec_params.n_frames).unwrap_or(0);
+    if hint_frames > 0 && channels > 0 {
+        samples.reserve((hint_frames as usize).saturating_mul(channels));
+    }
+    let mut sbuf: Option<((u32, usize), SampleBuffer<f32>)> = None;
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
@@ -109,10 +188,24 @@ fn decode_probed(probed: symphonia::core::probe::ProbeResult) -> Result<Pcm16Buf
                 if channels == 0 {
                     channels = spec.channels.count();
                 }
-                let mut sbuf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-                sbuf.copy_interleaved_ref(decoded);
-                for &x in sbuf.samples() {
-                    samples.push((x * 32768.0).clamp(-32768.0, 32767.0) as i16);
+                let key = (spec.rate, spec.channels.count());
+                let need_new = match &sbuf {
+                    Some((k, _)) => *k != key,
+                    None => true,
+                };
+                if need_new {
+                    sbuf = Some((
+                        key,
+                        SampleBuffer::<f32>::new(decoded.capacity() as u64, spec),
+                    ));
+                }
+                if let Some((_, sb)) = sbuf.as_mut() {
+                    sb.copy_interleaved_ref(decoded);
+                    samples.extend(
+                        sb.samples()
+                            .iter()
+                            .map(|&x| (x * 32768.0).clamp(-32768.0, 32767.0) as i16),
+                    );
                 }
             }
             Err(SymphoniaError::DecodeError(_)) => continue,
