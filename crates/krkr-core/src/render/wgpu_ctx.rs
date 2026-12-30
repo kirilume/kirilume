@@ -190,16 +190,25 @@ impl PendingReadback {
         let data = slice.get_mapped_range();
         let total = self.unpadded * self.height as usize;
         let mut out = take_frame_buf(total);
+        // Copy + alpha normalisation (every frame is opaque) in one pass.
         if self.unpadded == self.padded {
-            out.copy_from_slice(&data[..total]);
+            for (d, s) in out.chunks_exact_mut(4).zip(data[..total].chunks_exact(4)) {
+                d[0] = s[0];
+                d[1] = s[1];
+                d[2] = s[2];
+                d[3] = 255;
+            }
         } else {
             for y in 0..self.height as usize {
                 let row = &data[y * self.padded..y * self.padded + self.unpadded];
-                out[y * self.unpadded..(y + 1) * self.unpadded].copy_from_slice(row);
+                let dst = &mut out[y * self.unpadded..(y + 1) * self.unpadded];
+                for (d, s) in dst.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
+                    d[0] = s[0];
+                    d[1] = s[1];
+                    d[2] = s[2];
+                    d[3] = 255;
+                }
             }
-        }
-        for p in out.chunks_exact_mut(4) {
-            p[3] = 255;
         }
         drop(data);
         self.buffer.unmap();

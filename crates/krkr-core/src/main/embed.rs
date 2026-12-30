@@ -846,23 +846,30 @@ impl EmbeddedGame {
             return (1, 1, vec![0, 0, 0, 0]);
         };
         host.borrow_mut().need_render = false;
-        if let Some(p) = self.pending_capture.take() {
-            if let Some(frame) = layer_core::finish_pipelined_capture(&mut self.vm, p) {
-                if dirty {
-                    self.pipeline_idle = 0;
-                } else {
-                    self.pipeline_idle = self.pipeline_idle.saturating_add(1);
-                }
-                // Keep the pipeline fed while the scene is changing (game
-                // logic runs at 60Hz, so every other frame is a repeat); stop
-                // after a couple of unchanged frames once the scene is idle.
-                if dirty || self.pipeline_idle < 2 {
-                    self.pending_capture = layer_core::start_pipelined_capture(&mut self.vm);
-                }
+        if self.pending_capture.is_some() {
+            if dirty {
+                self.pipeline_idle = 0;
+            } else {
+                self.pipeline_idle = self.pipeline_idle.saturating_add(1);
+            }
+            // Start composing the current state BEFORE collecting the previous
+            // readback: the GPU composes frame N while the CPU reads frame N-1
+            // (the earlier texture->buffer copy is already ahead in the queue,
+            // so reusing the frame texture is safe).
+            let next = if dirty || self.pipeline_idle < 2 {
+                layer_core::start_pipelined_capture(&mut self.vm)
+            } else {
+                None
+            };
+            let prev = self.pending_capture.take().unwrap();
+            let frame = layer_core::finish_pipelined_capture(&mut self.vm, prev);
+            self.pending_capture = next;
+            if let Some(frame) = frame {
                 self.frame_count = self.frame_count.saturating_add(1);
                 self.last_frame = None;
                 return frame;
             }
+            self.pending_capture = None;
         }
         // No capture in flight (first frame or GPU fallback): render
         // synchronously and seed the next capture for the next call.

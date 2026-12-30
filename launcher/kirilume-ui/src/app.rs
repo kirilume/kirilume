@@ -53,6 +53,9 @@ struct RunningGame {
     title: String,
     session: EngineSession,
     texture: Option<TextureHandle>,
+    /// Canvas uploaded straight into a wgpu texture registered with egui
+    /// (skips the per-frame ColorImage allocation + egui texture delta).
+    native_tex: Option<(u32, u32, eframe::wgpu::Texture, egui::TextureId)>,
     frame_size: (u32, u32),
     started_at: i64,
 }
@@ -218,6 +221,7 @@ impl LauncherApp {
                         title: game.title.clone(),
                         session: es,
                         texture: None,
+                        native_tex: None,
                         frame_size: (640, 480),
                         started_at: now_unix(),
                     });
@@ -416,14 +420,15 @@ impl LauncherApp {
 }
 
 impl eframe::App for LauncherApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_running(&ctx);
         #[cfg(target_os = "android")]
         self.poll_android_pick();
         self.selftest_step(&ctx);
         if self.running.is_some() {
-            self.draw_game(ui);
+            let rs = frame.wgpu_render_state();
+            self.draw_game(ui, rs);
         } else if self.ensure_file_access(&ctx) {
             self.draw_shell(ui);
         } else {
@@ -1563,7 +1568,7 @@ impl LauncherApp {
         }
     }
 
-    fn draw_game(&mut self, root: &mut egui::Ui) {
+    fn draw_game(&mut self, root: &mut egui::Ui, rs: Option<&eframe::egui_wgpu::RenderState>) {
         let ctx = root.ctx().clone();
         // iOS uses the same touch-first (virtual controls + gestures) path.
         let mobile = cfg!(any(target_os = "android", target_os = "ios"));
@@ -1574,29 +1579,96 @@ impl LauncherApp {
                 // Take a fresh canvas frame from the worker (if any).
                 if let Some(run) = self.running.as_mut() {
                     if let Some((w, h, pixels)) = run.session.bridge.take_frame() {
-                        // Engine frames are always opaque (alpha 255), so the
-                        // premultiplied constructor is a straight byte copy
-                        // instead of per-pixel alpha scaling.
-                        let img = egui::ColorImage::from_rgba_premultiplied(
-                            [w as usize, h as usize],
-                            &pixels,
-                        );
-                        krkr_core::render::wgpu_ctx::recycle_frame_buffer(pixels);
-                        match &mut run.texture {
-                            Some(tex) => tex.set(img, TextureOptions::LINEAR),
-                            None => {
-                                run.texture = Some(ctx.load_texture(
-                                    "game-canvas",
-                                    img,
-                                    TextureOptions::LINEAR,
-                                ))
+                        let mut uploaded = false;
+                        if let Some(rs) = rs {
+                            use eframe::wgpu;
+                            let dev = &rs.device;
+                            let need_new = match &run.native_tex {
+                                Some((tw, th, _, _)) => *tw != w || *th != h,
+                                None => true,
+                            };
+                            if need_new {
+                                if let Some((_, _, _, old_id)) = run.native_tex.take() {
+                                    rs.renderer.write().free_texture(&old_id);
+                                }
+                                let tex = dev.create_texture(&wgpu::TextureDescriptor {
+                                    label: Some("kirilume-canvas"),
+                                    size: wgpu::Extent3d {
+                                        width: w,
+                                        height: h,
+                                        depth_or_array_layers: 1,
+                                    },
+                                    mip_level_count: 1,
+                                    sample_count: 1,
+                                    dimension: wgpu::TextureDimension::D2,
+                                    format: wgpu::TextureFormat::Rgba8Unorm,
+                                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                                        | wgpu::TextureUsages::COPY_DST,
+                                    view_formats: &[],
+                                });
+                                let view =
+                                    tex.create_view(&wgpu::TextureViewDescriptor::default());
+                                let id = rs.renderer.write().register_native_texture(
+                                    dev,
+                                    &view,
+                                    wgpu::FilterMode::Linear,
+                                );
+                                run.native_tex = Some((w, h, tex, id));
+                            }
+                            if let Some((_, _, tex, _)) = &run.native_tex {
+                                rs.queue.write_texture(
+                                    wgpu::TexelCopyTextureInfo {
+                                        texture: tex,
+                                        mip_level: 0,
+                                        origin: wgpu::Origin3d::ZERO,
+                                        aspect: wgpu::TextureAspect::All,
+                                    },
+                                    &pixels,
+                                    wgpu::TexelCopyBufferLayout {
+                                        offset: 0,
+                                        bytes_per_row: Some(w * 4),
+                                        rows_per_image: Some(h),
+                                    },
+                                    wgpu::Extent3d {
+                                        width: w,
+                                        height: h,
+                                        depth_or_array_layers: 1,
+                                    },
+                                );
+                                uploaded = true;
                             }
                         }
+                        if !uploaded {
+                            // Fallback: engine frames are always opaque (alpha
+                            // 255), so the premultiplied constructor is a
+                            // straight byte copy.
+                            let img = egui::ColorImage::from_rgba_premultiplied(
+                                [w as usize, h as usize],
+                                &pixels,
+                            );
+                            match &mut run.texture {
+                                Some(tex) => tex.set(img, TextureOptions::LINEAR),
+                                None => {
+                                    run.texture = Some(ctx.load_texture(
+                                        "game-canvas",
+                                        img,
+                                        TextureOptions::LINEAR,
+                                    ))
+                                }
+                            }
+                        }
+                        krkr_core::render::wgpu_ctx::recycle_frame_buffer(pixels);
                         run.frame_size = (w, h);
                     }
                 }
                 let (tex_id, canvas) = match self.running.as_ref() {
-                    Some(r) => (r.texture.as_ref().map(|t| t.id()), r.frame_size),
+                    Some(r) => (
+                        r.native_tex
+                            .as_ref()
+                            .map(|(_, _, _, id)| *id)
+                            .or_else(|| r.texture.as_ref().map(|t| t.id())),
+                        r.frame_size,
+                    ),
                     None => return,
                 };
                 let (cw, ch) = (canvas.0.max(1) as f32, canvas.1.max(1) as f32);
