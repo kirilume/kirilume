@@ -82,6 +82,16 @@ fn gpu_layers_enabled() -> bool {
         .unwrap_or(false)
 }
 
+use std::sync::atomic::AtomicU64;
+static WL_PROF_CALLS: AtomicU64 = AtomicU64::new(0);
+static WL_PROF_REFRESH: AtomicU64 = AtomicU64::new(0);
+static WL_PROF_RERENDER: AtomicU64 = AtomicU64::new(0);
+static WL_PROF_COLLECT: AtomicU64 = AtomicU64::new(0);
+static WL_PROF_CLONE: AtomicU64 = AtomicU64::new(0);
+static WL_PROF_SIG: AtomicU64 = AtomicU64::new(0);
+static WL_PROF_BIND: AtomicU64 = AtomicU64::new(0);
+static WL_PROF_DRAW: AtomicU64 = AtomicU64::new(0);
+
 struct Pipelines {
     pipeline: wgpu::RenderPipeline,
     pipeline_add: wgpu::RenderPipeline,
@@ -107,6 +117,9 @@ struct GpuLayersState {
     host_key: usize,
     pipelines: Option<Pipelines>,
     frame: Option<FrameTexture>,
+    root_frames: HashMap<ObjId, FrameTexture>,
+    root_sigs: HashMap<ObjId, (u64, FrameTexture)>,
+    root_draws: HashMap<ObjId, (u64, Vec<LayerDraw>)>,
     textures: HashMap<ObjId, CachedLayer>,
     total_bytes: usize,
     frame_no: u64,
@@ -118,6 +131,9 @@ impl Default for GpuLayersState {
             host_key: 0,
             pipelines: None,
             frame: None,
+            root_frames: HashMap::new(),
+            root_sigs: HashMap::new(),
+            root_draws: HashMap::new(),
             textures: HashMap::new(),
             total_bytes: 0,
             frame_no: 0,
@@ -274,11 +290,10 @@ fn ensure_pipelines(host: &WgpuHost, st: &mut GpuLayersState) {
             dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
             operation: wgpu::BlendOperation::Add,
         },
-        // Keep the destination alpha opaque; the final frame is normalized to
-        // alpha=255 like the software path.
+        // Accumulate destination alpha so root-layer frames can be sampled as premultiplied RGBA textures.
         alpha: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::Zero,
-            dst_factor: wgpu::BlendFactor::One,
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
             operation: wgpu::BlendOperation::Add,
         },
     });
@@ -289,8 +304,8 @@ fn ensure_pipelines(host: &WgpuHost, st: &mut GpuLayersState) {
             operation: wgpu::BlendOperation::Add,
         },
         alpha: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::Zero,
-            dst_factor: wgpu::BlendFactor::One,
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
             operation: wgpu::BlendOperation::Add,
         },
     });
@@ -321,6 +336,7 @@ fn ensure_pipelines(host: &WgpuHost, st: &mut GpuLayersState) {
     });
 }
 
+#[derive(Clone)]
 struct LayerDraw {
     id: ObjId,
     x: i64,
@@ -791,6 +807,470 @@ fn gpu_clear_color(argb: u32) -> wgpu::Color {
     }
 }
 
+struct PublishedLayerFrame {
+    frame: FrameTexture,
+    version: u64,
+}
+
+static PUBLISHED_LAYERS: OnceLock<Mutex<HashMap<ObjId, PublishedLayerFrame>>> = OnceLock::new();
+
+fn published_layers() -> &'static Mutex<HashMap<ObjId, PublishedLayerFrame>> {
+    PUBLISHED_LAYERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Publish a GPU-rendered frame for a core layer so the layer compositor can
+/// sample it directly instead of uploading LayerState pixels.
+pub fn publish_layer_frame(layer: ObjId, frame: FrameTexture, version: u64) {
+    let mut m = published_layers().lock().unwrap_or_else(|e| e.into_inner());
+    m.insert(layer, PublishedLayerFrame { frame, version });
+}
+
+fn prune_published_layers(vm: &Vm) {
+    let mut m = published_layers().lock().unwrap_or_else(|e| e.into_inner());
+    m.retain(|id, _| vm.arena.get(*id).is_some());
+}
+
+fn ensure_draw_bind_groups(
+    vm: &Vm,
+    host: &WgpuHost,
+    st: &mut GpuLayersState,
+    draws: &[LayerDraw],
+    frame_no: u64,
+) -> Vec<Option<wgpu::BindGroup>> {
+    let device = host.device();
+    let mut draw_bgs: Vec<Option<wgpu::BindGroup>> = Vec::with_capacity(draws.len());
+    for d in draws {
+        if d.solid {
+            draw_bgs.push(Some(
+                st.pipelines.as_ref().unwrap().blank_bind_group.clone(),
+            ));
+            continue;
+        }
+        let published_valid = published_layers()
+            .lock()
+            .ok()
+            .and_then(|m| {
+                m.get(&d.id)
+                    .map(|p| (p.frame.width, p.frame.height, p.version))
+            })
+            .map(|(pw, ph, pver)| {
+                d.u0 == 0.0
+                    && d.v0 == 0.0
+                    && d.u1 == 1.0
+                    && d.v1 == 1.0
+                    && pw == d.tex_w
+                    && ph == d.tex_h
+                    && vm
+                        .native_state::<LayerState>(d.id)
+                        .map(|l| l.pixel_version == pver)
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if let Some(px) = d.pixels.as_ref().filter(|_| !published_valid) {
+            let same_size = st
+                .textures
+                .get(&d.id)
+                .map(|t| t.width == d.tex_w && t.height == d.tex_h)
+                .unwrap_or(false);
+            if same_size {
+                if let Some(t) = st.textures.get_mut(&d.id) {
+                    upload_texture(host, &t.texture, d.tex_w, d.tex_h, px);
+                    t.used = frame_no;
+                    t.version = u64::MAX;
+                    draw_bgs.push(Some(t.bind_group.clone()));
+                } else {
+                    draw_bgs.push(None);
+                }
+            } else {
+                let Some(st_pipelines) = st.pipelines.as_ref() else {
+                    draw_bgs.push(None);
+                    continue;
+                };
+                let bgl_ref = st_pipelines.bgl.clone();
+                let sampler_ref = st_pipelines.sampler.clone();
+                let tex = create_texture(host, d.tex_w, d.tex_h);
+                upload_texture(host, &tex, d.tex_w, d.tex_h, px);
+                if std::env::var_os("KRKR_RS_DEBUG_GPU_LAYERS").is_some() {
+                    use std::sync::atomic::{AtomicU64, Ordering};
+                    static U: AtomicU64 = AtomicU64::new(0);
+                    static B: AtomicU64 = AtomicU64::new(0);
+                    U.fetch_add(1, Ordering::Relaxed);
+                    B.fetch_add((d.tex_w as u64) * (d.tex_h as u64) * 4, Ordering::Relaxed);
+                }
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("krkr-transition-bg"),
+                    layout: &bgl_ref,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&sampler_ref),
+                        },
+                    ],
+                });
+                let bytes = (d.tex_w as usize) * (d.tex_h as usize) * 4 + 512;
+                if let Some(old) = st.textures.remove(&d.id) {
+                    st.total_bytes = st.total_bytes.saturating_sub(old.bytes);
+                }
+                st.textures.insert(
+                    d.id,
+                    CachedLayer {
+                        version: u64::MAX,
+                        width: d.tex_w,
+                        height: d.tex_h,
+                        texture: tex,
+                        bind_group: bg.clone(),
+                        bytes,
+                        used: frame_no,
+                    },
+                );
+                st.total_bytes += bytes;
+                draw_bgs.push(Some(bg));
+            }
+            continue;
+        }
+        if published_valid {
+            let published = published_layers()
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&d.id).map(|p| p.frame.clone()));
+            if let Some(frame) = published {
+                if let Some(st_pipelines) = st.pipelines.as_ref() {
+                    let bgl_ref = st_pipelines.bgl.clone();
+                    let sampler_ref = st_pipelines.sampler.clone();
+                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("krkr-published-layer-bg"),
+                        layout: &bgl_ref,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&frame.view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::Sampler(&sampler_ref),
+                            },
+                        ],
+                    });
+                    draw_bgs.push(Some(bg));
+                    continue;
+                }
+            }
+        }
+        let Ok(lst) = vm.native_state::<LayerState>(d.id) else {
+            draw_bgs.push(None);
+            continue;
+        };
+        let version = lst.pixel_version;
+        let need = match st.textures.get(&d.id) {
+            Some(t) => t.version != version || t.width != d.tex_w || t.height != d.tex_h,
+            None => true,
+        };
+        if need {
+            let Some(st_pipelines) = st.pipelines.as_ref() else {
+                draw_bgs.push(None);
+                continue;
+            };
+            let bgl_ref = st_pipelines.bgl.clone();
+            let sampler_ref = st_pipelines.sampler.clone();
+            let tex = create_texture(host, d.tex_w, d.tex_h);
+            upload_texture(host, &tex, d.tex_w, d.tex_h, &lst.pixels);
+            if std::env::var_os("KRKR_RS_DEBUG_GPU_LAYERS").is_some() {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static U: AtomicU64 = AtomicU64::new(0);
+                static B: AtomicU64 = AtomicU64::new(0);
+                let u = U.fetch_add(1, Ordering::Relaxed) + 1;
+                B.fetch_add((d.tex_w as u64) * (d.tex_h as u64) * 4, Ordering::Relaxed);
+                if u % 60 == 1 {
+                    eprintln!("[gpulayers] layer upload id={} name={:?} {}x{} ver={}", d.id.index(), lst.name, d.tex_w, d.tex_h, version);
+                }
+            }
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("krkr-layer-bg"),
+                layout: &bgl_ref,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&sampler_ref),
+                    },
+                ],
+            });
+            let bytes = (d.tex_w as usize) * (d.tex_h as usize) * 4 + 512;
+            if let Some(old) = st.textures.remove(&d.id) {
+                st.total_bytes = st.total_bytes.saturating_sub(old.bytes);
+            }
+            st.textures.insert(
+                d.id,
+                CachedLayer {
+                    version,
+                    width: d.tex_w,
+                    height: d.tex_h,
+                    texture: tex,
+                    bind_group: bg.clone(),
+                    bytes,
+                    used: frame_no,
+                },
+            );
+            st.total_bytes += bytes;
+            draw_bgs.push(Some(bg));
+        } else {
+            if let Some(t) = st.textures.get_mut(&d.id) {
+                t.used = frame_no;
+            }
+            draw_bgs.push(st.textures.get(&d.id).map(|t| t.bind_group.clone()));
+        }
+    }
+    draw_bgs
+}
+
+/// Render one core layer tree (non-D3D layers) into a cached GPU frame
+/// texture so draw-device compositors can sample it directly on the GPU.
+/// Returns None for unsupported trees so callers can fall back to software.
+pub fn render_root_layer_frame(
+    vm: &Vm,
+    root: ObjId,
+    host: &WgpuHost,
+    ow: u32,
+    oh: u32,
+) -> Option<FrameTexture> {
+    if !gpu_layers_enabled() || ow == 0 || oh == 0 {
+        return None;
+    }
+    prune_published_layers(vm);
+    let lst = vm.native_state::<LayerState>(root).ok()?;
+    let pw = lst.width.max(0);
+    let ph = lst.height.max(0);
+    if pw <= 0 || ph <= 0 {
+        return None;
+    }
+    let sx = ow as f32 / pw as f32;
+    let sy = oh as f32 / ph as f32;
+    let t0 = std::time::Instant::now();
+    let mut st_guard = layers_state().lock().unwrap_or_else(|e| e.into_inner());
+    let st = &mut *st_guard;
+    let host_key = host as *const WgpuHost as usize;
+    if st.host_key != host_key {
+        *st = GpuLayersState {
+            host_key,
+            ..Default::default()
+        };
+    }
+    st.frame_no = st.frame_no.wrapping_add(1);
+    let _prof_on = std::env::var_os("KRKR_RS_DEBUG_GPU_LAYERS").is_some();
+    let mut _t = std::time::Instant::now();
+    let refresh_draws = match st.root_draws.get(&root) {
+        Some((last, cached)) => {
+            st.frame_no.wrapping_sub(*last) >= 4
+                || cached.iter().any(|d| d.pixels.is_some())
+        }
+        None => true,
+    };
+    let draws: Vec<LayerDraw> = if refresh_draws {
+        if _prof_on { WL_PROF_REFRESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+        let mut d: Vec<LayerDraw> = Vec::new();
+        if !collect_draws(
+            vm,
+            root,
+            0,
+            0,
+            sx,
+            sy,
+            LT_OPAQUE,
+            1.0,
+            (0, 0, ow as i64, oh as i64),
+            &mut d,
+        ) {
+            if std::env::var_os("KRKR_RS_DEBUG_GPU_LAYERS").is_some() {
+                eprintln!("[gpulayers] root {:?} unsupported -> CPU fallback", root);
+            }
+            return None;
+        }
+        let cur = st.frame_no;
+        if _prof_on { WL_PROF_COLLECT.fetch_add(_t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); _t = std::time::Instant::now(); }
+        st.root_draws.insert(root, (cur, d.clone()));
+        d
+    } else {
+        let d = st.root_draws
+            .get(&root)
+            .map(|(_, d)| d.clone())
+            .unwrap_or_default();
+        if _prof_on { WL_PROF_CLONE.fetch_add(_t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); }
+        d
+    };
+    if _prof_on {
+        use std::sync::atomic::Ordering;
+        static RN: AtomicU64 = AtomicU64::new(0);
+        if RN.fetch_add(1, Ordering::Relaxed) % 600 == 0 {
+            eprintln!("[gpulayers] root {:?} draws={}", root, draws.len());
+        }
+    }
+    ensure_pipelines(host, st);
+    let frame = match st.root_frames.get(&root) {
+        Some(f) if f.width == ow && f.height == oh => f.clone(),
+        _ => {
+            let f = host.create_frame_texture(ow, oh);
+            st.root_frames.insert(root, f.clone());
+            f
+        }
+    };
+    // Skip re-rendering when the layer tree draw list and layer versions are
+    // unchanged since the last frame (static UI pages).
+    if _prof_on { _t = std::time::Instant::now(); }
+    let sig: u64 = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for d in &draws {
+            d.id.index().hash(&mut h);
+            d.id.generation().hash(&mut h);
+            (d.x, d.y, d.w, d.h, d.tex_w, d.tex_h).hash(&mut h);
+            (d.u0.to_bits(), d.v0.to_bits(), d.u1.to_bits(), d.v1.to_bits()).hash(&mut h);
+            (d.opacity, d.mode.to_bits(), d.additive, d.solid).hash(&mut h);
+            d.pixels.is_some().hash(&mut h);
+            if d.pixels.is_none() {
+                if let Ok(lst) = vm.native_state::<LayerState>(d.id) {
+                    lst.pixel_version.hash(&mut h);
+                }
+            }
+        }
+        h.finish()
+    };
+    if _prof_on {
+        use std::sync::atomic::Ordering;
+        WL_PROF_SIG.fetch_add(_t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        WL_PROF_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some((old_sig, old_frame)) = st.root_sigs.get(&root) {
+        if *old_sig == sig && old_frame.width == ow && old_frame.height == oh {
+            return Some(frame);
+        }
+    }
+    if _prof_on { _t = std::time::Instant::now(); WL_PROF_RERENDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    let frame_no = st.frame_no;
+    let t1 = std::time::Instant::now();
+    let draw_bgs = ensure_draw_bind_groups(vm, host, st, &draws, frame_no);
+    let t_bind = t1.elapsed();
+    if _prof_on { WL_PROF_BIND.fetch_add(t_bind.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); _t = std::time::Instant::now(); }
+    let device = host.device();
+    let queue = host.queue();
+    let (pipeline, pipeline_add) = {
+        let p = st.pipelines.as_ref().unwrap();
+        (p.pipeline.clone(), p.pipeline_add.clone())
+    };
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("krkr-root-layer-encoder"),
+    });
+    if draws.is_empty() {
+        {
+            let _rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("krkr-root-layer-clear-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &frame.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+        }
+    } else {
+        let verts = build_vertices(&draws, ow, oh);
+        let mut vb_bytes: Vec<u8> = Vec::with_capacity(verts.len() * 4);
+        for v in &verts {
+            vb_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let vbuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("krkr-root-layer-vb"),
+            size: vb_bytes.len() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&vbuf, 0, &vb_bytes);
+        {
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("krkr-root-layer-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &frame.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rp.set_vertex_buffer(0, vbuf.slice(..));
+            for (i, bg) in draw_bgs.iter().enumerate() {
+                let Some(bg) = bg else { continue };
+                if draws[i].additive {
+                    rp.set_pipeline(&pipeline_add);
+                } else {
+                    rp.set_pipeline(&pipeline);
+                }
+                rp.set_bind_group(0, bg, &[]);
+                let first = (i * 6) as u32;
+                rp.draw(first..first + 6, 0..1);
+            }
+        }
+    }
+    queue.submit(Some(encoder.finish()));
+    if _prof_on {
+        use std::sync::atomic::Ordering;
+        WL_PROF_DRAW.fetch_add(_t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let n = WL_PROF_CALLS.load(Ordering::Relaxed);
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if n >= LAST.load(Ordering::Relaxed) + 120 {
+            LAST.store(n, Ordering::Relaxed);
+            let calls = n.max(1);
+            let _ = calls;
+            let k = 120u64;
+            eprintln!(
+                "[wlprof] calls={} refresh={} rerender={} collect={}us clone={}us sig={}us bind={}us draw={}us",
+                n,
+                WL_PROF_REFRESH.swap(0, Ordering::Relaxed),
+                WL_PROF_RERENDER.swap(0, Ordering::Relaxed),
+                WL_PROF_COLLECT.swap(0, Ordering::Relaxed) / k / 1000,
+                WL_PROF_CLONE.swap(0, Ordering::Relaxed) / k / 1000,
+                WL_PROF_SIG.swap(0, Ordering::Relaxed) / k / 1000,
+                WL_PROF_BIND.swap(0, Ordering::Relaxed) / k / 1000,
+                WL_PROF_DRAW.swap(0, Ordering::Relaxed) / k / 1000,
+            );
+        }
+    }
+    st.root_sigs.insert(root, (sig, frame.clone()));
+    if std::env::var_os("KRKR_RS_DEBUG_GPU_LAYERS").is_some() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        static C: AtomicU64 = AtomicU64::new(0);
+        static B: AtomicU64 = AtomicU64::new(0);
+        static R: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+        C.fetch_add(t1.duration_since(t0).as_micros() as u64, Ordering::Relaxed);
+        B.fetch_add(t_bind.as_micros() as u64, Ordering::Relaxed);
+        R.fetch_add(t1.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if n % 60 == 0 {
+            eprintln!("[gpulayers] frames={} collect={}us bind={}us draw={}us draws={}", n, C.swap(0, Ordering::Relaxed)/60, B.swap(0, Ordering::Relaxed)/60, R.swap(0, Ordering::Relaxed)/60, draws.len());
+        }
+    }
+    Some(frame)
+}
+
 /// Render the active window's core layer tree with wgpu.
 ///
 /// Returns `Some(frame)` when the tree was supported and rendered (the frame
@@ -823,6 +1303,8 @@ pub fn render_window_views(
     if !gpu_layers_enabled() || ow == 0 || oh == 0 {
         return None;
     }
+    prune_published_layers(vm);
+    let t_start = std::time::Instant::now();
     let clear = gpu_clear_color(clear_color);
     let overlays = collect_overlay_draws(vm, win, ow, oh);
     let mut draws: Vec<LayerDraw> = Vec::new();
@@ -879,133 +1361,21 @@ pub fn render_window_views(
         (p.pipeline.clone(), p.pipeline_add.clone())
     };
 
+    let t_collect = t_start.elapsed();
+    let t_bg0 = std::time::Instant::now();
     // Ensure texture cache entries for each draw.
-    let mut draw_bgs: Vec<Option<wgpu::BindGroup>> = Vec::with_capacity(draws.len());
-    for d in &draws {
-        if d.solid {
-            draw_bgs.push(Some(
-                st.pipelines.as_ref().unwrap().blank_bind_group.clone(),
-            ));
-            continue;
-        }
-        if let Some(px) = &d.pixels {
-            let same_size = st
-                .textures
-                .get(&d.id)
-                .map(|t| t.width == d.tex_w && t.height == d.tex_h)
-                .unwrap_or(false);
-            if same_size {
-                if let Some(t) = st.textures.get_mut(&d.id) {
-                    upload_texture(host, &t.texture, d.tex_w, d.tex_h, px);
-                    t.used = frame_no;
-                    t.version = u64::MAX;
-                    draw_bgs.push(Some(t.bind_group.clone()));
-                } else {
-                    draw_bgs.push(None);
-                }
-            } else {
-                let Some(st_pipelines) = st.pipelines.as_ref() else {
-                    draw_bgs.push(None);
-                    continue;
-                };
-                let bgl_ref = st_pipelines.bgl.clone();
-                let sampler_ref = st_pipelines.sampler.clone();
-                let tex = create_texture(host, d.tex_w, d.tex_h);
-                upload_texture(host, &tex, d.tex_w, d.tex_h, px);
-                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("krkr-transition-bg"),
-                    layout: &bgl_ref,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&sampler_ref),
-                        },
-                    ],
-                });
-                let bytes = (d.tex_w as usize) * (d.tex_h as usize) * 4 + 512;
-                if let Some(old) = st.textures.remove(&d.id) {
-                    st.total_bytes = st.total_bytes.saturating_sub(old.bytes);
-                }
-                st.textures.insert(
-                    d.id,
-                    CachedLayer {
-                        version: u64::MAX,
-                        width: d.tex_w,
-                        height: d.tex_h,
-                        texture: tex,
-                        bind_group: bg.clone(),
-                        bytes,
-                        used: frame_no,
-                    },
-                );
-                st.total_bytes += bytes;
-                draw_bgs.push(Some(bg));
-            }
-            continue;
-        }
-        let Ok(lst) = vm.native_state::<LayerState>(d.id) else {
-            draw_bgs.push(None);
-            continue;
-        };
-        let version = lst.pixel_version;
-        let need = match st.textures.get(&d.id) {
-            Some(t) => {
-                t.version != version || t.width != d.tex_w || t.height != d.tex_h
-            }
-            None => true,
-        };
-        if need {
-            let Ok(st_pipelines) = st.pipelines.as_ref().ok_or(()) else {
-                draw_bgs.push(None);
-                continue;
-            };
-            let bgl_ref = st_pipelines.bgl.clone();
-            let sampler_ref = st_pipelines.sampler.clone();
-            let tex = create_texture(host, d.tex_w, d.tex_h);
-            upload_texture(host, &tex, d.tex_w, d.tex_h, &lst.pixels);
-            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("krkr-layer-bg"),
-                layout: &bgl_ref,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&sampler_ref),
-                    },
-                ],
-            });
-            let bytes = (d.tex_w as usize) * (d.tex_h as usize) * 4 + 512;
-            if let Some(old) = st.textures.remove(&d.id) {
-                st.total_bytes = st.total_bytes.saturating_sub(old.bytes);
-            }
-            st.textures.insert(
-                d.id,
-                CachedLayer {
-                    version,
-                    width: d.tex_w,
-                    height: d.tex_h,
-                    texture: tex,
-                    bind_group: bg.clone(),
-                    bytes,
-                    used: frame_no,
-                },
-            );
-            st.total_bytes += bytes;
-            draw_bgs.push(Some(bg));
-        } else {
-            if let Some(t) = st.textures.get_mut(&d.id) {
-                t.used = frame_no;
-            }
-            draw_bgs.push(st.textures.get(&d.id).map(|t| t.bind_group.clone()));
+    let draw_bgs = ensure_draw_bind_groups(vm, host, st, &draws, frame_no);
+    let t_bg = t_bg0.elapsed();
+    if std::env::var_os("KRKR_RS_DEBUG_GPU_LAYERS").is_some() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        static D: AtomicU64 = AtomicU64::new(0);
+        static B: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+        D.fetch_add(t_collect.as_micros() as u64, Ordering::Relaxed);
+        B.fetch_add(t_bg.as_micros() as u64, Ordering::Relaxed);
+        if n % 60 == 0 {
+            eprintln!("[wl] frames={} draws={} collect_us={} bg_us={}", n, draws.len(), D.swap(0, Ordering::Relaxed)/60, B.swap(0, Ordering::Relaxed)/60);
         }
     }
 

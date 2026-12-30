@@ -18,11 +18,15 @@ use crate::psb::{decode_bc3, Kind, PsbReader, PsbCipher};
 // small helpers
 // ---------------------------------------------------------------------------
 
-pub fn clean_name(s: &str) -> String {
+pub fn clean_name_str(s: &str) -> &str {
     match s.find('\0') {
-        Some(i) => s[..i].to_string(),
-        None => s.to_string(),
+        Some(i) => &s[..i],
+        None => s,
     }
+}
+
+pub fn clean_name(s: &str) -> String {
+    clean_name_str(s).to_string()
 }
 
 fn to_double_opt(s: Option<String>, dflt: f64) -> f64 {
@@ -97,6 +101,20 @@ pub fn emote_frame_interpolates(t: i32) -> bool {
     t == FRAME_TYPE_LINEAR
 }
 
+/// Precomputed frame path classification (constant for the lifetime of the
+/// loaded file). Avoids re-parsing strings for every node on every frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum EmoteFrameKind {
+    #[default]
+    None,
+    Icon,
+    SubMotion,
+    Layout,
+    Clip,
+    Blank,
+    Shape,
+}
+
 #[derive(Clone, Debug)]
 pub struct EmoteFrame {
     pub time: f64,
@@ -151,6 +169,10 @@ pub struct EmoteFrame {
     // source/icon indices instead (same file scope).
     pub resolved: Cell<bool>,
     pub resolved_icon: Cell<Option<(u32, u32)>>,
+    /// Precomputed path classification (see `EmoteFile::finalize_frames`).
+    pub kind: EmoteFrameKind,
+    /// Precomputed shape kind: 0 point, 1 circle, 2 default quad, 3 quad.
+    pub shape_type: i32,
 }
 
 impl Default for EmoteFrame {
@@ -213,6 +235,8 @@ impl Default for EmoteFrame {
             blank_oy: 0.0,
             resolved: Cell::new(false),
             resolved_icon: Cell::new(None),
+            kind: EmoteFrameKind::None,
+            shape_type: 2,
         }
     }
 }
@@ -820,6 +844,7 @@ impl EmoteFile {
             }
         }
         self.build_parameter_index();
+        self.finalize_frames();
         Ok(())
     }
 
@@ -1282,6 +1307,112 @@ impl EmoteFile {
             }
         }
         Ok(())
+    }
+
+    /// Resolve every frame's icon lookup and path classification once at load
+    /// time. Runtime pose solving then only branches on the cached enum.
+    fn finalize_frames(&mut self) {
+        struct FrameInfo {
+            icon: Option<(u32, u32)>,
+            kind: EmoteFrameKind,
+            shape_type: i32,
+            bw: f64,
+            bh: f64,
+            box_: f64,
+            boy: f64,
+        }
+        let mut updates: Vec<FrameInfo> = Vec::new();
+        for m in self.motions.iter() {
+            for n in m.nodes.iter() {
+                for f in n.frames.iter() {
+                    let icon = self.find_icon_by_path(&f.path);
+                    let path = f.path.as_str();
+                    let mut bw = f.blank_w;
+                    let mut bh = f.blank_h;
+                    let mut box_ = f.blank_ox;
+                    let mut boy = f.blank_oy;
+                    let kind = if icon.is_some() {
+                        EmoteFrameKind::Icon
+                    } else if f.is_sub_motion || path.starts_with("motion/") {
+                        EmoteFrameKind::SubMotion
+                    } else if path == "layout" {
+                        EmoteFrameKind::Layout
+                    } else if path == "clip" {
+                        EmoteFrameKind::Clip
+                    } else {
+                        let mut token = path.split('/').next().unwrap_or("");
+                        if token == "src" {
+                            token = path.split('/').nth(1).unwrap_or("");
+                        }
+                        if token == "blank" {
+                            if !f.has_blank_region {
+                                let rest: Vec<&str> = path
+                                    .splitn(2, '/')
+                                    .nth(1)
+                                    .unwrap_or("")
+                                    .split(':')
+                                    .collect();
+                                bw = rest
+                                    .first()
+                                    .and_then(|s| s.parse::<i32>().ok())
+                                    .unwrap_or(0) as f64;
+                                bh = rest
+                                    .get(1)
+                                    .and_then(|s| s.parse::<i32>().ok())
+                                    .unwrap_or(0) as f64;
+                                box_ = rest
+                                    .get(2)
+                                    .and_then(|s| s.parse::<i32>().ok())
+                                    .unwrap_or(0) as f64;
+                                boy = rest
+                                    .get(3)
+                                    .and_then(|s| s.parse::<i32>().ok())
+                                    .unwrap_or(0) as f64;
+                            }
+                            EmoteFrameKind::Blank
+                        } else if token == "shape" {
+                            EmoteFrameKind::Shape
+                        } else {
+                            EmoteFrameKind::None
+                        }
+                    };
+                    let shape_type = if path.contains("shape/circle") {
+                        1
+                    } else if path.contains("shape/point") {
+                        0
+                    } else if path.contains("shape/quad") {
+                        3
+                    } else {
+                        2
+                    };
+                    updates.push(FrameInfo {
+                        icon: icon.map(|(a, b)| (a as u32, b as u32)),
+                        kind,
+                        shape_type,
+                        bw,
+                        bh,
+                        box_,
+                        boy,
+                    });
+                }
+            }
+        }
+        let mut it = updates.into_iter();
+        for m in self.motions.iter_mut() {
+            for n in m.nodes.iter_mut() {
+                for f in n.frames.iter_mut() {
+                    let Some(info) = it.next() else { return };
+                    f.resolved.set(true);
+                    f.resolved_icon.set(info.icon);
+                    f.kind = info.kind;
+                    f.shape_type = info.shape_type;
+                    f.blank_w = info.bw;
+                    f.blank_h = info.bh;
+                    f.blank_ox = info.box_;
+                    f.blank_oy = info.boy;
+                }
+            }
+        }
     }
 
     fn parse_motion(&mut self, off: u32, _oname: &str, mname: &str) -> Result<(), String> {
@@ -2229,7 +2360,7 @@ impl EmoteFile {
     }
     pub fn get_variable_value(&self, name: &str, out: &mut f32) -> bool {
         let rv = self.runtime_variables.borrow();
-        if let Some(v) = rv.get(&Self::runtime_key(name)) {
+        if let Some(v) = rv.get(clean_name_str(name)) {
             *out = *v;
             true
         } else {

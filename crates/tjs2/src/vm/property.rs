@@ -258,13 +258,16 @@ impl Vm {
                 let id = *id;
                 self.ensure_valid(id)?;
                 if let Value::Integer(n) = idx {
-                    if let Some(len) = self.array_len_of(id) {
-                        let i = if *n < 0 { len as i64 + *n } else { *n };
-                        if i < 0 || i as usize >= len {
-                            return Ok(Value::Void);
-                        }
-                        if let Some(v) = self.array_get_exact(id, i as usize) {
-                            return Ok(v);
+                    if let Some(o) = self.arena.get(id) {
+                        if let ObjectData::Native(store) = &o.data {
+                            if let Some(s) = store.find::<crate::array::ArrayState>() {
+                                let len = s.items.len();
+                                let i = if *n < 0 { len as i64 + *n } else { *n };
+                                if i < 0 || i as usize >= len {
+                                    return Ok(Value::Void);
+                                }
+                                return Ok(s.items[i as usize].clone());
+                            }
                         }
                     }
                 }
@@ -317,18 +320,25 @@ impl Vm {
         };
         self.ensure_valid(id)?;
         if let Value::Integer(n) = idx {
-            if let Some(len) = self.array_len_of(id) {
-                let i = if *n < 0 { len as i64 + *n } else { *n };
-                if i < 0 {
-                    return Err(TjsThrow::error(format!(
-                        "Member \"{}\" does not exist",
-                        ops::to_string(idx)
-                    )));
+            if let Some(o) = self.arena.get_mut(id) {
+                if let ObjectData::Native(store) = &mut o.data {
+                    if let Some(s) = store.find_mut::<crate::array::ArrayState>() {
+                        let len = s.items.len();
+                        let i = if *n < 0 { len as i64 + *n } else { *n };
+                        if i < 0 {
+                            return Err(TjsThrow::error(format!(
+                                "Member \"{}\" does not exist",
+                                ops::to_string(idx)
+                            )));
+                        }
+                        let i = i as usize;
+                        if i >= s.items.len() {
+                            s.items.resize(i + 1, Value::Void);
+                        }
+                        s.items[i] = val;
+                        return Ok(());
+                    }
                 }
-                if self.array_set_exact(id, i as usize, val) {
-                    return Ok(());
-                }
-                return Ok(());
             }
         }
         if let Some(f) = self.find_class_ops(id, |o| o.set_index) {

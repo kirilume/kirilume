@@ -9,6 +9,8 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use crate::value::Value;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnOp {
     Neg,
@@ -239,6 +241,201 @@ pub struct TryHandler {
     pub catch: u32,
 }
 
+/// Compact register-VM opcode. Instructions are fixed 12-byte words: the
+/// interpreter reads all operands from the instruction itself instead of
+/// chasing variable-length operand words in the bytecode stream.
+#[repr(u16)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegOp {
+    Nop,
+    /// a = dst, imm = const pool index
+    LoadConst,
+    /// a = dst, b = src (move, source cleared)
+    Move,
+    /// a = dst, b = src (copy/clone)
+    Copy,
+    /// a = reg (reset to void)
+    Clear,
+    LoadThis,
+    LoadGlobal,
+    LoadSuper,
+    LoadThisMember,
+    StoreThisMember,
+    GetMember,
+    SetMember,
+    GetIndex,
+    /// a = dst, b = obj, c = idx, imm = value register
+    SetIndex,
+    DeleteMember,
+    DeleteIndex,
+    DeleteThisMember,
+    GetSuperMember,
+    SetSuperMember,
+    Unary,
+    /// a = dst, b = lhs reg, c = RegOp discriminant of binary op, imm = const index
+    BinConst,
+    /// a = local reg (in-place), c = RegOp discriminant, imm = const index
+    BinLocalConst,
+    /// Fused obj.name = obj.name op const: a = dst, b = obj, imm = fused op index.
+    MemberBinConst,
+    /// Fused obj[idx] = obj[idx] op const: a = dst, b = obj, c = idx, imm = fused op index.
+    IndexBinConst,
+    /// Fused LoadThis + GetMember: a = dst, imm = name index.
+    LoadThisGetMember,
+    /// Fused this.name = this.name op rhs: a = dst, b = rhs reg, c = opcode, imm = name index.
+    ThisMemberBinReg,
+    /// Fused obj.name = lhs op rhs: a = dst, b = obj, imm = fused op index.
+    BinarySetMember,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Idiv,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Ushr,
+    Eq,
+    Neq,
+    StrictEq,
+    StrictNeq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    InstanceOf,
+    LAnd,
+    LOr,
+    Invalidate,
+    TypeOfMember,
+    TypeOfThisMember,
+    TypeOfIndex,
+    SetMemberIgnore,
+    SetIndexIgnore,
+    GetMemberIgnore,
+    GetIndexIgnore,
+    GetThisMemberIgnore,
+    StoreThisMemberIgnore,
+    DefaultPropGet,
+    DefaultPropSet,
+    IsValid,
+    Eval,
+    EvalVoid,
+    InContextOf,
+    DefineProperty,
+    Jump,
+    JumpIfFalse,
+    JumpIfTrue,
+    /// Fused compare + conditional branch against a constant:
+    /// a = lhs reg, b = binary RegOp discriminant, c = const index, imm = target.
+    JumpIfFalseBinConst,
+    JumpIfTrueBinConst,
+    /// Fused compare + conditional branch between two registers:
+    /// a = lhs reg, b = rhs reg, c = binary RegOp discriminant, imm = target.
+    JumpIfFalseBinReg,
+    JumpIfTrueBinReg,
+    Call,
+    CallOmit,
+    CallArgs,
+    CallVoid,
+    CallVoidOmit,
+    CallVoidArgs,
+    CallMethod,
+    CallMethodOmit,
+    CallMethodArgs,
+    CallMethodVoid,
+    CallMethodVoidOmit,
+    CallMethodVoidArgs,
+    CallThisMethod,
+    CallThisMethodOmit,
+    CallThisMethodArgs,
+    CallThisMethodVoid,
+    CallThisMethodVoidOmit,
+    CallThisMethodVoidArgs,
+    CallSuperMethod,
+    CallSuperMethodOmit,
+    CallSuperMethodArgs,
+    CallSuperMethodVoid,
+    CallSuperMethodVoidOmit,
+    CallSuperMethodVoidArgs,
+    New,
+    NewOmit,
+    NewArgs,
+    Return,
+    ReturnVoid,
+    Throw,
+    PushTry,
+    PopTry,
+    MakeClosure,
+    MakeClass,
+    MakeClassDeferred,
+    BindClassBases,
+}
+
+/// One fixed-size register-VM instruction (12 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Instr {
+    pub op: RegOp,
+    pub a: u16,
+    pub b: u16,
+    pub c: u16,
+    pub imm: u32,
+}
+
+impl Instr {
+    #[inline(always)]
+    pub fn new(op: RegOp, a: u16, b: u16, c: u16, imm: u32) -> Self {
+        Instr { op, a, b, c, imm }
+    }
+}
+
+/// Argument descriptor for calls with expansion (expr * / * forwarding).
+#[derive(Clone, Debug)]
+pub struct CallSpec {
+    /// Property name index for method calls with expanded arguments.
+    pub name_idx: u32,
+    pub kinds: Vec<CallArgKind>,
+}
+
+/// DefineProperty payload.
+#[derive(Clone, Debug)]
+pub struct PropDef {
+    pub name: Rc<str>,
+    pub getter: Option<u32>,
+    pub setter: Option<u32>,
+}
+
+/// Side-table entry for fused member/index binary-constant operations.
+#[derive(Clone, Debug)]
+pub struct FusedMemberOp {
+    pub name_idx: u32,
+    pub const_idx: u32,
+    pub op_code: u16,
+    pub lhs_reg: u16,
+    pub rhs_reg: u16,
+}
+
+/// Register-VM code and constant pools of one function.
+#[derive(Clone, Debug, Default)]
+pub struct RegCode {
+    pub code: Vec<Instr>,
+    pub consts: Vec<Value>,
+    pub names: Vec<Rc<str>>,
+    pub call_specs: Vec<CallSpec>,
+    pub prop_defs: Vec<PropDef>,
+    pub fused_ops: Vec<FusedMemberOp>,
+    /// Catch destination register for each try handler.
+    pub catch_regs: Vec<u16>,
+    pub max_regs: u16,
+    /// True when the function body can observe its complete incoming argument
+    /// list (... forwarding / * rest / collapse parameter).
+    pub uses_full_args: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct FunctionProto {
     pub name: String,
@@ -252,7 +449,7 @@ pub struct FunctionProto {
     /// slots; remaining slots hold `var` bindings, catch bindings and compiler
     /// temporaries).
     pub local_count: u32,
-    pub code: Vec<Op>,
+    pub reg: RegCode,
     pub handlers: Vec<TryHandler>,
     /// Out-argument writeback information for call instructions: call pc →
     /// list of (argument index, caller local slot). Mirrors the reference
@@ -270,7 +467,7 @@ pub struct FunctionProto {
 }
 
 impl FunctionProto {
-    pub fn new(name: impl Into<String>, params: Vec<String>, code: Vec<Op>) -> Self {
+    pub fn new(name: impl Into<String>, params: Vec<String>, reg: RegCode) -> Self {
         let local_count = params.len() as u32;
         FunctionProto {
             name: name.into(),
@@ -278,7 +475,7 @@ impl FunctionProto {
             collapse_param: None,
             unnamed_rest_base: 0,
             local_count,
-            code,
+            reg,
             handlers: Vec::new(),
             out_calls: HashMap::new(),
             nested_decls: Vec::new(),
@@ -331,5 +528,18 @@ pub struct Program {
 impl Program {
     pub fn function(&self, index: u32) -> Option<Rc<FunctionProto>> {
         self.functions.get(index as usize).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn register_instruction_is_compact() {
+        // The old stack bytecode Op was 56 bytes; register instructions are
+        // fixed 12-byte words.
+        assert_eq!(std::mem::size_of::<Instr>(), 12);
+        assert_eq!(std::mem::size_of::<Value>(), 24);
     }
 }

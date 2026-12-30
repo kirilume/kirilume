@@ -10,7 +10,7 @@ tjs2 = { path = "../tjs2" }
 emote = { path = "../emote" }
 krkr-vfs = { path = "../krkr-vfs" }
 encoding_rs = "0.8.44"
-flate2 = "1"
+flate2 = { version = "1", features = ["zlib-rs"] }
 png = "0.17"
 jpeg-decoder = "0.3"
 symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "vorbis", "flac", "pcm", "ogg", "wav", "aac", "isomp4"] }

@@ -18,9 +18,10 @@ use std::rc::Rc;
 
 use crate::arena::{Arena, ObjId};
 use crate::bytecode::{
-    Argc, BinOp, CallArgKind, ClassTemplate, FunctionProto, Op, Program, PropertyTemplate, UnOp,
+    BinOp, CallArgKind, ClassTemplate, FunctionProto, Program, PropertyTemplate, RegOp, UnOp,
 };
 use crate::error::TjsThrow;
+use crate::fxhash::FxBuildHasher;
 use crate::native::{
     ClassOps, NativeClassDef, NativeComponent, NativeMemberDef, NativeMemberKind, NativeMethodFn,
     NativeState, NativeStore,
@@ -106,6 +107,26 @@ pub struct ClassMemberAttach {
     pub previous: Option<PropSlot>,
 }
 
+/// One cached compiled eval/expression program. The entry function index
+/// points into `Vm::program.functions`; sources containing preprocessor
+/// directives (`@`) are never cached so PP state changes stay observable.
+struct EvalCacheEntry {
+    src: String,
+    result_needed: bool,
+    is_expr: bool,
+    entry: u32,
+}
+
+fn eval_cache_hash(src: &str, result_needed: bool, is_expr: bool) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in src.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= (result_needed as u64) | ((is_expr as u64) << 1);
+    h.wrapping_mul(0x0000_0100_0000_01b3)
+}
+
 pub struct Vm {
     pub arena: Arena<ScriptObject>,
     pub globals: ObjId,
@@ -126,9 +147,9 @@ pub struct Vm {
     /// Names of functions currently executing (for Scripts.getTraceString).
     pub trace_stack: Vec<TraceFrame>,
     /// Objects whose "missing" hook is enabled (Scripts.setCallMissing).
-    pub call_missing: HashSet<ObjId>,
+    pub call_missing: HashSet<ObjId, FxBuildHasher>,
     /// Re-entrancy guard for missing member dispatch.
-    pub missing_busy: HashSet<ObjId>,
+    pub missing_busy: HashSet<ObjId, FxBuildHasher>,
     /// Most recent RegExp object that ran `test`/`exec` (original LastRegExp).
     pub last_regexp: Option<ObjId>,
     /// Out-argument writes requested by the native call currently executing
@@ -145,10 +166,10 @@ pub struct Vm {
     pub(crate) legacy_class_init_insts: Vec<ObjId>,
     /// Names marked with TJS_HIDDENMEMBER (skipped by Scripts.getObjectKeys /
     /// foreach / struct comparison, still counted by getObjectCount).
-    hidden_props: HashSet<(ObjId, String)>,
+    hidden_props: HashSet<(ObjId, String), FxBuildHasher>,
     /// Members whose script-side assignment is ignored (custom dispatch
     /// PropSet-swallow semantics, e.g. PackinOne's Scripts.loadDataPack).
-    sticky_props: HashSet<(ObjId, String)>,
+    sticky_props: HashSet<(ObjId, String), FxBuildHasher>,
     /// Recycled stack-machine frames (locals/stack buffers) to avoid heap
     /// allocation on every call.
     frame_pool: Vec<Frame>,
@@ -163,53 +184,52 @@ pub struct Vm {
     pub(crate) dict_global_fallback: u32,
     /// Preprocessor variables (`tTJS::PPValues`) of this script engine.
     pp_vars: crate::preprocess::PpVars,
+    /// Bounded cache of compiled `eval` / `Scripts.eval` programs.
+    eval_cache: HashMap<u64, Vec<EvalCacheEntry>, FxBuildHasher>,
+    eval_cache_len: usize,
 }
 
 struct Frame {
     pc: usize,
-    stack: Vec<Value>,
-    locals: Vec<Value>,
+    /// Unified register file: locals occupy 0..local_count, operand stack
+    /// temporaries live above them (slot N -> register local_count + N).
+    regs: Vec<Value>,
     this_obj: Option<ObjId>,
-    /// `super` target for code running in this frame (primary base of the
+    /// super target for code running in this frame (primary base of the
     /// enclosing class); inherited by nested closures.
     super_class: Option<ObjId>,
     try_stack: Vec<usize>,
-    /// Complete argument list this frame was invoked with (including extras
-    /// beyond declared parameters); `...` forwards it unchanged.
+    /// Complete argument list this frame was invoked with (only retained when
+    /// the function can observe it via ... forwarding / * rest params).
     call_args: Vec<Value>,
-    /// Base index for unnamed `*` rest arguments of the invoking function.
+    /// Base index for unnamed * rest arguments of the invoking function.
     unnamed_rest_base: u32,
     /// Closure object currently executing (for shared nested function
     /// declaration objects).
     closure_self: Option<ObjId>,
-    /// Pending return value for Flow::Return.
-    ret: Option<Value>,
 }
 
-impl Frame {
-    fn this_id(&self, globals: ObjId) -> ObjId {
-        self.this_obj.unwrap_or(globals)
+impl Default for Frame {
+    fn default() -> Self {
+        Frame {
+            pc: 0,
+            regs: Vec::new(),
+            this_obj: None,
+            super_class: None,
+            try_stack: Vec::new(),
+            call_args: Vec::new(),
+            unnamed_rest_base: 0,
+            closure_self: None,
+        }
     }
 }
 
-enum Flow {
-    Next,
-    Jump(u32),
-    Return,
-}
-
-fn pop(stack: &mut Vec<Value>) -> Result<Value, TjsThrow> {
-    stack
-        .pop()
-        .ok_or_else(|| TjsThrow::error("internal error: operand stack underflow"))
-}
-
-/// Copy native out-argument writes back to caller local slots recorded by the
-/// compiler for this call instruction.
+/// Copy native out-argument writes back to caller local registers recorded by
+/// the compiler for this call instruction.
 fn apply_out_writes(
     proto: &FunctionProto,
     pc: u32,
-    frame: &mut Frame,
+    regs: &mut [Value],
     writes: Vec<(usize, Value)>,
 ) {
     if writes.is_empty() {
@@ -220,7 +240,7 @@ fn apply_out_writes(
     };
     for (arg_idx, val) in writes {
         if let Some(&(_, slot)) = slots.iter().find(|(ai, _)| *ai == arg_idx as u32) {
-            if let Some(local) = frame.locals.get_mut(slot as usize) {
+            if let Some(local) = regs.get_mut(slot as usize) {
                 *local = val;
             }
         }
@@ -339,21 +359,23 @@ impl Vm {
             storage_hooks: None,
             current_this: Vec::new(),
             trace_stack: Vec::new(),
-            call_missing: HashSet::new(),
-            missing_busy: HashSet::new(),
+            call_missing: HashSet::with_hasher(FxBuildHasher::default()),
+            missing_busy: HashSet::with_hasher(FxBuildHasher::default()),
             last_regexp: None,
             native_out_writes: Vec::new(),
             native_result_discarded: false,
             legacy_proxy: None,
             legacy_class_init_insts: Vec::new(),
-            hidden_props: HashSet::new(),
-            sticky_props: HashSet::new(),
+            hidden_props: HashSet::with_hasher(FxBuildHasher::default()),
+            sticky_props: HashSet::with_hasher(FxBuildHasher::default()),
             frame_pool: Vec::new(),
             arg_pool: Vec::new(),
             legacy_slot_pool: Vec::new(),
             legacy_reg_pool: Vec::new(),
             dict_global_fallback: 0,
             pp_vars: crate::preprocess::PpVars::default(),
+            eval_cache: HashMap::with_hasher(FxBuildHasher::default()),
+            eval_cache_len: 0,
         };
         crate::builtins::install(&mut vm);
         let g = vm.globals;
@@ -631,6 +653,7 @@ impl Vm {
         for id in dead {
             self.arena.remove(id);
         }
+        self.arena.compact();
         if let Some(id) = self.last_regexp {
             if !marked.contains(&id) {
                 self.last_regexp = None;
@@ -739,10 +762,15 @@ impl Vm {
         src: &str,
         this_obj: Option<ObjId>,
     ) -> Result<Value, TjsThrow> {
+        if let Some(entry) = self.cached_program_entry(src, false, false) {
+            return self.invoke_program_entry(entry, this_obj);
+        }
         let program = self
             .compile_source(src)
             .map_err(|e| TjsThrow::error(e.to_string()))?;
-        self.execute_program_with_this(program, this_obj)
+        let entry = self.register_program(program)?;
+        self.cache_program_entry(src, false, false, entry);
+        self.invoke_program_entry(entry, this_obj)
     }
 
     /// Evaluate `src` as a TJS2 expression in `this_obj`'s context, returning
@@ -766,12 +794,64 @@ impl Vm {
         this_obj: Option<ObjId>,
         result_needed: bool,
     ) -> Result<Value, TjsThrow> {
+        if let Some(entry) = self.cached_program_entry(src, result_needed, true) {
+            let v = self.invoke_program_entry(entry, this_obj)?;
+            return Ok(if result_needed { v } else { Value::Void });
+        }
         let program = match self.compile_expression_source(src, result_needed) {
             Ok(p) => p,
             Err(e) => return Err(TjsThrow::error(e.to_string())),
         };
-        let v = self.execute_program_with_this(program, this_obj)?;
+        let entry = self.register_program(program)?;
+        self.cache_program_entry(src, result_needed, true, entry);
+        let v = self.invoke_program_entry(entry, this_obj)?;
         Ok(if result_needed { v } else { Value::Void })
+    }
+
+    fn cached_program_entry(&self, src: &str, result_needed: bool, is_expr: bool) -> Option<u32> {
+        if src.as_bytes().contains(&b'@') {
+            return None;
+        }
+        let bucket = self.eval_cache.get(&eval_cache_hash(src, result_needed, is_expr))?;
+        bucket
+            .iter()
+            .find(|e| {
+                e.is_expr == is_expr && e.result_needed == result_needed && e.src == src
+            })
+            .map(|e| e.entry)
+    }
+
+    fn cache_program_entry(&mut self, src: &str, result_needed: bool, is_expr: bool, entry: u32) {
+        if src.as_bytes().contains(&b'@') {
+            return;
+        }
+        if self.eval_cache_len >= 1024 {
+            self.eval_cache.clear();
+            self.eval_cache_len = 0;
+        }
+        let h = eval_cache_hash(src, result_needed, is_expr);
+        let bucket = self.eval_cache.entry(h).or_default();
+        if !bucket
+            .iter()
+            .any(|e| e.is_expr == is_expr && e.result_needed == result_needed && e.src == src)
+        {
+            bucket.push(EvalCacheEntry {
+                src: src.to_string(),
+                result_needed,
+                is_expr,
+                entry,
+            });
+            self.eval_cache_len += 1;
+        }
+    }
+
+    fn invoke_program_entry(&mut self, entry_idx: u32, this_obj: Option<ObjId>) -> Result<Value, TjsThrow> {
+        let entry = self
+            .program
+            .function(entry_idx)
+            .ok_or_else(|| TjsThrow::error("internal error: missing entry function"))?;
+        let globals = self.globals;
+        self.invoke(&entry, Some(this_obj.unwrap_or(globals)), None, Vec::new(), None)
     }
 
     /// Run another compiled program in this VM, sharing the global object.
@@ -784,20 +864,27 @@ impl Vm {
         program: Program,
         this_obj: Option<ObjId>,
     ) -> Result<Value, TjsThrow> {
+        let entry_idx = self.register_program(program)?;
+        self.invoke_program_entry(entry_idx, this_obj)
+    }
+
+    fn register_program(&mut self, program: Program) -> Result<u32, TjsThrow> {
         let fn_base = self.program.functions.len() as u32;
         let cls_base = self.program.classes.len() as u32;
         for f in &program.functions {
-            let mut code = f.code.clone();
-            for op in &mut code {
-                match op {
-                    Op::MakeClosure(i) => *i += fn_base,
-                    Op::MakeClass(i) | Op::MakeClassDeferred(i) => *i += cls_base,
-                    Op::DefineProperty(_, get, set) => {
-                        if let Some(i) = get {
-                            *i += fn_base;
-                        }
-                        if let Some(i) = set {
-                            *i += fn_base;
+            let mut reg = f.reg.clone();
+            for ins in &mut reg.code {
+                match ins.op {
+                    RegOp::MakeClosure => ins.imm += fn_base,
+                    RegOp::MakeClass | RegOp::MakeClassDeferred => ins.imm += cls_base,
+                    RegOp::DefineProperty => {
+                        if let Some(def) = reg.prop_defs.get_mut(ins.imm as usize) {
+                            if let Some(i) = &mut def.getter {
+                                *i += fn_base;
+                            }
+                            if let Some(i) = &mut def.setter {
+                                *i += fn_base;
+                            }
                         }
                     }
                     _ => {}
@@ -809,7 +896,7 @@ impl Vm {
                 collapse_param: f.collapse_param,
                 unnamed_rest_base: f.unnamed_rest_base,
                 local_count: f.local_count,
-                code,
+                reg,
                 handlers: f.handlers.clone(),
                 out_calls: f.out_calls.clone(),
                 nested_decls: f
@@ -851,13 +938,7 @@ impl Vm {
             }
             self.program.classes.push(c);
         }
-        let entry_idx = fn_base + program.entry;
-        let entry = self
-            .program
-            .function(entry_idx)
-            .ok_or_else(|| TjsThrow::error("internal error: missing entry function"))?;
-        let globals = self.globals;
-        self.invoke(&entry, Some(this_obj.unwrap_or(globals)), None, Vec::new(), None)
+        Ok(fn_base + program.entry)
     }
 
     /// Read a global property value (convenience for hosts / tests).
@@ -1002,7 +1083,7 @@ impl Vm {
         let id = self.alloc_obj(ScriptObject {
             meta: None,
             props,
-            data: ObjectData::Class(cd),
+            data: ObjectData::Class(Box::new(cd)),
             class_names: Vec::new(),
             invalidated: false,
             invalidating: false,
@@ -1162,24 +1243,6 @@ impl Vm {
                 .find::<crate::array::ArrayState>()
                 .and_then(|s| s.items.get(i).cloned()),
             _ => None,
-        }
-    }
-
-    #[inline]
-    fn array_set_exact(&mut self, id: ObjId, i: usize, val: Value) -> bool {
-        match self.arena.get_mut(id).map(|o| &mut o.data) {
-            Some(ObjectData::Native(store)) => {
-                if let Some(s) = store.find_mut::<crate::array::ArrayState>() {
-                    if i >= s.items.len() {
-                        s.items.resize(i + 1, Value::Void);
-                    }
-                    s.items[i] = val;
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => false,
         }
     }
 

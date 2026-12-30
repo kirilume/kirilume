@@ -28,8 +28,8 @@ use crate::value::Value;
 /// Executable payload of a script function value.
 #[derive(Clone)]
 pub enum FunctionCode {
-    /// Stack-machine bytecode produced by our compiler.
-    Stack(Rc<FunctionProto>),
+    /// Register bytecode produced by our compiler.
+    Reg(Rc<FunctionProto>),
     /// Original TJS2 register-machine bytecode loaded from a `TJS2` file.
     Legacy(Rc<LegacyContext>),
 }
@@ -122,7 +122,7 @@ pub enum ObjectData {
     None,
     Closure(FunctionObject),
     /// A class object (script or native).
-    Class(ClassData),
+    Class(Box<ClassData>),
     /// Instance of (or subclass of) a native class with attached state.
     Native(NativeStore),
     /// Standalone native function value (global functions, class methods read
@@ -189,7 +189,7 @@ impl ScriptObject {
         ScriptObject {
             meta: None,
             props: PropMap::default(),
-            data: ObjectData::Class(cd),
+            data: ObjectData::Class(Box::new(cd)),
             class_names: Vec::new(),
             invalidated: false,
             invalidating: false,

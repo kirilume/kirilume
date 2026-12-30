@@ -212,6 +212,8 @@ pub struct PhysicsSimulation {
     pub bustForce: Vector3,
     pub hairForce: Vector3,
     pub partsForce: Vector3,
+    /// O(1) membership test for `needsAnchor` (rebuilt by `reset`).
+    pub anchorLabelSet: std::collections::HashSet<String>,
 }
 
 impl Default for PhysicsSimulation {
@@ -237,6 +239,7 @@ impl Default for PhysicsSimulation {
             bustForce: Vector3::zero(),
             hairForce: Vector3::zero(),
             partsForce: Vector3::zero(),
+            anchorLabelSet: std::collections::HashSet::new(),
         }
     }
 }
@@ -387,6 +390,13 @@ impl PhysicsSimulation {
         };
         add(&mut self.chains, hair, true);
         add(&mut self.chains, parts, false);
+        self.anchorLabelSet.clear();
+        for b in &self.busts {
+            self.anchorLabelSet.insert(b.rule.baseLayer.clone());
+        }
+        for c in &self.chains {
+            self.anchorLabelSet.insert(c.rule.baseLayer.clone());
+        }
     }
 
     pub fn empty(&self) -> bool {
@@ -394,17 +404,7 @@ impl PhysicsSimulation {
     }
 
     pub fn needsAnchor(&self, label: &str) -> bool {
-        for b in &self.busts {
-            if b.rule.baseLayer == label {
-                return true;
-            }
-        }
-        for c in &self.chains {
-            if c.rule.baseLayer == label {
-                return true;
-            }
-        }
-        false
+        self.anchorLabelSet.contains(label)
     }
     pub fn needs_anchor(&self, label: &str) -> bool {
         self.needsAnchor(label)

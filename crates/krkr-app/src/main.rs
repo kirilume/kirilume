@@ -18,6 +18,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 
+
+
 #[derive(Parser)]
 #[command(name = "kirilume", version, about = "Kirilume — krkr Rust reimplementation toolkit")]
 struct Cli {

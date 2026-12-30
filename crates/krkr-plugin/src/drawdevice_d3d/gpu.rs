@@ -57,7 +57,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         var c = textureSample(tex, samp, in.uv);
         let m = method - 100;
         let opa = g.params.x;
-        if (m == 7) {
+        if (m == 11) {
+            // wgpu_layers root-layer frames are premultiplied; restore straight alpha
+            // on sampling before applying opacity with RM_ALPHA semantics.
+            let a = c.a;
+            if (a > 0.0) {
+                c = vec4<f32>(c.r / a, c.g / a, c.b / a, a);
+            } else {
+                c = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            }
+            let na = floor(a * opa * 255.0 * (255.0 / 256.0)) / 255.0;
+            c = vec4<f32>(c.r, c.g, c.b, na);
+        } else if (m == 7) {
             c = g.uniform_color;
         } else if (m == 2) {
             let na = floor(opa * 255.0 * (255.0 / 256.0)) / 255.0;
@@ -121,6 +132,8 @@ const RM_FILL: i32 = 107;
 const RM_COPYCOLOR: i32 = 108;
 const RM_COPYOPAQUE: i32 = 109;
 const RM_COPYMASK: i32 = 110;
+/// Premultiplied-alpha root-layer frame (rendered by wgpu_layers); straight alpha is restored after sampling.
+const RM_LAYER_PREMUL: i32 = 111;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum TargetKey {
@@ -147,6 +160,7 @@ struct GpuDraw {
     color_modulation: [f32; 4],
     method: f32,
     target_size: (u32, u32),
+    key: u64,
 }
 
 struct GpuBatch {
@@ -158,14 +172,23 @@ struct GpuBatch {
     clear_seq: HashMap<TargetKey, u32>,
 }
 
-impl GpuBatch {
-    fn new() -> Self {
+impl Default for GpuBatch {
+    fn default() -> Self {
         GpuBatch {
             draws: Vec::new(),
             draw_seq: Vec::new(),
             clears: HashMap::new(),
             clear_seq: HashMap::new(),
         }
+    }
+}
+
+impl GpuBatch {
+    fn reset(&mut self) {
+        self.draws.clear();
+        self.draw_seq.clear();
+        self.clears.clear();
+        self.clear_seq.clear();
     }
     fn clear(&mut self, key: TargetKey, color: [f64; 4]) {
         let seq = self.clear_seq.get(&key).copied().unwrap_or(0) + 1;
@@ -204,6 +227,18 @@ pub(super) struct GpuDeviceState {
     video_overlays: HashMap<ObjId, (u64, GpuImage, u64)>,
     managers: HashMap<i64, GpuImage>,
     blank: Option<GpuImage>,
+    /// Bind groups cached by stable texture/mask key; uniform data is shared via dynamic offsets in one large buffer.
+    batch_bg_cache: HashMap<u64, wgpu::BindGroup>,
+    batch_ub: Option<wgpu::Buffer>,
+    batch_vb: Option<wgpu::Buffer>,
+    batch_ib: Option<wgpu::Buffer>,
+    /// Per-frame reusable submission scratch buffers to avoid repeated allocations and double copies.
+    scratch_vb: Vec<u8>,
+    scratch_ib: Vec<u8>,
+    scratch_ub: Vec<u8>,
+    scratch_bgs: Vec<wgpu::BindGroup>,
+    scratch_meta: Vec<(BlendKind, u32, u32)>,
+    batch: GpuBatch,
     frame_no: u64,
 }
 
@@ -220,6 +255,16 @@ impl Default for GpuDeviceState {
             video_overlays: HashMap::new(),
             managers: HashMap::new(),
             blank: None,
+            batch_bg_cache: HashMap::new(),
+            batch_ub: None,
+            batch_vb: None,
+            batch_ib: None,
+            scratch_vb: Vec::new(),
+            scratch_ib: Vec::new(),
+            scratch_ub: Vec::new(),
+            scratch_bgs: Vec::new(),
+            scratch_meta: Vec::new(),
+            batch: GpuBatch::default(),
             frame_no: 0,
         }
     }
@@ -241,6 +286,11 @@ impl GpuDeviceState {
         self.video_overlays.clear();
         self.managers.clear();
         self.blank = None;
+        self.batch_bg_cache.clear();
+        self.batch_ub = None;
+        self.batch_vb = None;
+        self.batch_ib = None;
+        self.batch = GpuBatch::default();
         self.frame_no = 0;
     }
 
@@ -260,6 +310,8 @@ impl GpuDeviceState {
             let cutoff = ages[ages.len() - MAX_ICONS];
             self.icons.retain(|_, (_, used)| *used >= cutoff);
         }
+        let icons_before = self.icons.len();
+        let d3d_before = self.d3d_images.len();
         let arena = &vm.arena;
         self.d3d_images.retain(|id, (_, _, used)| {
             let alive = arena.get(*id).map(|o| !o.invalidated).unwrap_or(false);
@@ -272,6 +324,7 @@ impl GpuDeviceState {
             self.d3d_images.retain(|_, (_, _, used)| *used >= cutoff);
         }
         const MAX_VIDEO_OVERLAYS: usize = 16;
+        let overlays_before = self.video_overlays.len();
         self.video_overlays.retain(|id, (_, _, used)| {
             let alive = arena.get(*id).map(|o| !o.invalidated).unwrap_or(false);
             alive && now.saturating_sub(*used) < MAX_AGE_FRAMES
@@ -281,6 +334,14 @@ impl GpuDeviceState {
             ages.sort_unstable();
             let cutoff = ages[ages.len() - MAX_VIDEO_OVERLAYS];
             self.video_overlays.retain(|_, (_, _, used)| *used >= cutoff);
+        }
+        // Cache keys include texture identity; bind groups for evicted textures must be dropped together,
+        // otherwise the cache keeps stale texture references alive and prevents GPU memory release.
+        if self.icons.len() != icons_before
+            || self.d3d_images.len() != d3d_before
+            || self.video_overlays.len() != overlays_before
+        {
+            self.batch_bg_cache.clear();
         }
     }
 }
@@ -371,8 +432,8 @@ fn create_pipelines(device: &wgpu::Device) -> GpuPipelines {
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(64),
                 },
                 count: None,
             },
@@ -517,7 +578,7 @@ fn create_pipelines(device: &wgpu::Device) -> GpuPipelines {
 
 fn rm_pipeline_index(method: i32) -> usize {
     match method {
-        RM_ALPHA | RM_CONSTALPHA => 1,
+        RM_ALPHA | RM_CONSTALPHA | RM_LAYER_PREMUL => 1,
         RM_ADD => 2,
         RM_SUB => 3,
         RM_MUL => 4,
@@ -638,6 +699,10 @@ fn d3d_image_view(
         Some(px),
     );
     let view = img.view.clone();
+    if gpu.d3d_images.contains_key(&img_id) {
+        // Old texture replaced by a new version: drop cached bind groups that reference the old view.
+        gpu.batch_bg_cache.clear();
+    }
     gpu.d3d_images.insert(img_id, (version, img, now));
     let _ = vm;
     Some(view)
@@ -663,6 +728,7 @@ fn ensure_mask(
             None,
         );
         gpu.masks.insert(slot, img);
+        gpu.batch_bg_cache.clear();
     }
     let view = gpu.masks.get(&slot).unwrap().view.clone();
     view
@@ -686,7 +752,7 @@ struct GpuEmoteHost<'a> {
     out_key: TargetKey,
     width: u32,
     height: u32,
-    icon_views: Vec<(wgpu::TextureView, u32, u32, usize)>,
+    icon_views: Vec<(wgpu::TextureView, u32, u32, usize, u64)>,
     cur_target: TargetKey,
     mask_slot: Option<usize>,
     blend_mode: i32,
@@ -718,7 +784,11 @@ impl<'a> EmoteRenderHost for GpuEmoteHost<'a> {
         }
         let (img, used) = self.gpu.icons.get_mut(&key)?;
         *used = now;
-        let entry = (img.view.clone(), img.width, img.height, key.2);
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        let tex_key = h.finish();
+        let entry = (img.view.clone(), img.width, img.height, key.2, tex_key);
         self.icon_views.push(entry);
         Some(self.icon_views.len() - 1)
     }
@@ -763,7 +833,7 @@ impl<'a> EmoteRenderHost for GpuEmoteHost<'a> {
         if vertices.is_empty() || indices.len() < 3 {
             return;
         }
-        let Some((view, _tw, _th, _)) = self.icon_views.get(texture).cloned() else {
+        let Some((view, _tw, _th, _, tex_key)) = self.icon_views.get(texture).cloned() else {
             return;
         };
         let mask = self.mask_slot.and_then(|slot| {
@@ -804,6 +874,7 @@ impl<'a> EmoteRenderHost for GpuEmoteHost<'a> {
             color_modulation,
             method: -1.0,
             target_size: (target_w, target_h),
+            key: tex_key ^ (self.mask_slot.unwrap_or(usize::MAX) as u64).wrapping_mul(0x9e3779b97f4a7c15),
         });
     }
 
@@ -1012,6 +1083,9 @@ fn record_layer(
             _ => 0,
         };
         let blend = mesh_pipeline_index(mesh_mode);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::{Hash, Hasher};
+        (img_id.index(), img_id.generation(), version).hash(&mut h);
         batch.push(GpuDraw {
             target: out_key,
             blend: BlendKind::Mesh(blend),
@@ -1024,6 +1098,7 @@ fn record_layer(
             color_modulation: [1.0; 4],
             method: -1.0,
             target_size: (ow, oh),
+            key: h.finish(),
         });
     }
     for eid in emote_players {
@@ -1047,11 +1122,31 @@ fn upload_manager_page(
     if root_idx >= roots.len() {
         return None;
     }
+    let key = root_idx as i64;
+    // GPU path: render the non-D3D layer tree directly on the GPU and sample
+    // it as the manager page texture, avoiding CPU composite + full upload.
+    if let Some(frame) = krkr_core::render::wgpu_layers::render_root_layer_frame(
+        vm,
+        roots[root_idx],
+        host,
+        ow,
+        oh,
+    ) {
+        gpu.managers.insert(
+            key,
+            GpuImage {
+                width: frame.width,
+                height: frame.height,
+                texture: frame.texture,
+                view: frame.view,
+            },
+        );
+        return gpu.managers.get(&key).map(|m| m.view.clone());
+    }
     let pixels = composite_root_layer_rgba(vm, roots[root_idx], ow as usize, oh as usize);
     if pixels.len() != (ow as usize) * (oh as usize) * 4 {
         return None;
     }
-    let key = root_idx as i64;
     let need_new = match gpu.managers.get(&key) {
         Some(m) => m.width != ow || m.height != oh,
         None => true,
@@ -1089,9 +1184,12 @@ fn record_layer_manager(
         return;
     };
     let (verts, indices) = upload_fullscreen_quad();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    use std::hash::{Hash, Hasher};
+    (root_idx, ow, oh).hash(&mut h);
     batch.push(GpuDraw {
         target: out_key,
-        blend: BlendKind::Rm(rm_pipeline_index(RM_ALPHA)),
+        blend: BlendKind::Rm(rm_pipeline_index(RM_LAYER_PREMUL)),
         texture: view,
         mask: None,
         vertices: verts,
@@ -1099,8 +1197,9 @@ fn record_layer_manager(
         opacity: 1.0,
         uniform_color: None,
         color_modulation: [1.0; 4],
-        method: RM_ALPHA as f32,
+        method: RM_LAYER_PREMUL as f32,
         target_size: (ow, oh),
+        key: h.finish(),
     });
 }
 
@@ -1180,6 +1279,9 @@ fn record_video_overlays(
             [nx1, ny1, 1.0, 1.0],
             [nx0, ny1, 0.0, 1.0],
         ];
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::{Hash, Hasher};
+        (id.index(), id.generation(), version).hash(&mut h);
         batch.push(GpuDraw {
             target: out_key,
             blend: BlendKind::Rm(rm_pipeline_index(RM_COPYOPAQUE)),
@@ -1192,6 +1294,7 @@ fn record_video_overlays(
             color_modulation: [1.0; 4],
             method: RM_COPYOPAQUE as f32,
             target_size: (ow, oh),
+            key: h.finish(),
         });
     }
 }
@@ -1204,10 +1307,18 @@ fn execute_batch(
     out_view: &wgpu::TextureView,
     ow: u32,
     oh: u32,
-) -> Result<(), TjsThrow> {
+    defer_submit: bool,
+) -> Result<Option<wgpu::CommandBuffer>, TjsThrow> {
     let blank = blank_view(host, gpu);
-    let Some(pipelines) = gpu.pipelines.as_ref() else {
-        return Ok(());
+    let Some((layout, sampler, mesh_pipes, rm_pipes)) = gpu.pipelines.as_ref().map(|p| {
+        (
+            p.layout.clone(),
+            p.sampler.clone(),
+            p.mesh.clone(),
+            p.rm.clone(),
+        )
+    }) else {
+        return Ok(None);
     };
     let device = host.device();
     let queue = host.queue();
@@ -1245,110 +1356,135 @@ fn execute_batch(
                     occlusion_query_set: None,
                 });
             }
-            queue.submit(Some(encoder.finish()));
+            let cb = encoder.finish();
+            if defer_submit {
+                return Ok(Some(cb));
+            }
+            queue.submit(Some(cb));
         }
-        return Ok(());
+        return Ok(None);
     }
 
+    let draw_count = batch.draws.len();
     let total_vertices: usize = batch.draws.iter().map(|d| d.vertices.len()).sum();
     let total_indices: usize = batch.draws.iter().map(|d| d.indices.len()).sum();
-    let mut vb_data: Vec<f32> = Vec::with_capacity(total_vertices * 4);
-    let mut ib_data: Vec<u32> = Vec::with_capacity(total_indices);
-    let mut utexts: Vec<Vec<u8>> = Vec::with_capacity(batch.draws.len());
-    struct Meta {
-        blend: BlendKind,
-        texture: wgpu::TextureView,
-        mask: Option<wgpu::TextureView>,
-        first_index: u32,
-        index_count: u32,
-    }
-    let mut metas: Vec<Meta> = Vec::with_capacity(batch.draws.len());
-    for d in &batch.draws {
-        let base = (vb_data.len() / 4) as u32;
+    let use_u16 = total_vertices <= (u16::MAX as usize) + 1;
+    // Reuse scratch buffers to avoid per-frame allocations and the second float/u32 copy.
+    let mut vb_bytes = std::mem::take(&mut gpu.scratch_vb);
+    let mut ib_bytes = std::mem::take(&mut gpu.scratch_ib);
+    let mut ub_bytes = std::mem::take(&mut gpu.scratch_ub);
+    let mut metas = std::mem::take(&mut gpu.scratch_meta);
+    vb_bytes.clear();
+    ib_bytes.clear();
+    metas.clear();
+    vb_bytes.reserve(total_vertices * 16);
+    ib_bytes.reserve(total_indices * if use_u16 { 2 } else { 4 });
+    const UB_STRIDE: usize = 256;
+    ub_bytes.clear();
+    ub_bytes.resize(draw_count * UB_STRIDE, 0);
+    let mut base_verts: u32 = 0;
+    for (i, d) in batch.draws.iter().enumerate() {
         for v in &d.vertices {
-            vb_data.extend_from_slice(v);
+            for f in v.iter() {
+                vb_bytes.extend_from_slice(&f.to_ne_bytes());
+            }
         }
-        let first_index = ib_data.len() as u32;
+        let first_index = (ib_bytes.len() / if use_u16 { 2 } else { 4 }) as u32;
         for &idx in &d.indices {
-            ib_data.push(base + idx as u32);
+            let vi = base_verts + idx as u32;
+            if use_u16 {
+                ib_bytes.extend_from_slice(&(vi as u16).to_ne_bytes());
+            } else {
+                ib_bytes.extend_from_slice(&vi.to_ne_bytes());
+            }
         }
-        let enable_color = if d.uniform_color.is_some() { 1.0f32 } else { 0.0 };
-        let enable_mask = if d.mask.is_some() { 1.0f32 } else { 0.0 };
-        let mut ub = [0u8; 64];
+        base_verts += d.vertices.len() as u32;
+        let mut vals = [0.0f32; 16];
         let uc = d.uniform_color.unwrap_or([0.0; 4]);
-        let mut write_f = |i: usize, v: f32| {
-            ub[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
-        };
-        write_f(0, uc[0]);
-        write_f(1, uc[1]);
-        write_f(2, uc[2]);
-        write_f(3, uc[3]);
-        for k in 0..4 {
-            write_f(4 + k, d.color_modulation[k]);
+        vals[0..4].copy_from_slice(&uc);
+        vals[4..8].copy_from_slice(&d.color_modulation);
+        vals[8] = d.opacity;
+        vals[9] = if d.uniform_color.is_some() { 1.0 } else { 0.0 };
+        vals[10] = if d.mask.is_some() { 1.0 } else { 0.0 };
+        vals[11] = d.method;
+        vals[14] = d.target_size.0 as f32;
+        vals[15] = d.target_size.1 as f32;
+        let o = i * UB_STRIDE;
+        for (j, v) in vals.iter().enumerate() {
+            ub_bytes[o + j * 4..o + j * 4 + 4].copy_from_slice(&v.to_ne_bytes());
         }
-        write_f(8, d.opacity);
-        write_f(9, enable_color);
-        write_f(10, enable_mask);
-        write_f(11, d.method);
-        write_f(14, d.target_size.0 as f32);
-        write_f(15, d.target_size.1 as f32);
-        utexts.push(ub.to_vec());
-        metas.push(Meta {
-            blend: d.blend,
-            texture: d.texture.clone(),
-            mask: d.mask.clone(),
-            first_index,
-            index_count: d.indices.len() as u32,
-        });
+        metas.push((d.blend, first_index, d.indices.len() as u32));
     }
-    let vbuf_bytes: Vec<u8> = unsafe {
-        std::slice::from_raw_parts(vb_data.as_ptr() as *const u8, vb_data.len() * 4).to_vec()
-    };
-    let ibuf_bytes: Vec<u8> = unsafe {
-        std::slice::from_raw_parts(ib_data.as_ptr() as *const u8, ib_data.len() * 4).to_vec()
-    };
-    let vbuf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("krkr-d3d-gpu-vb"),
-        size: (vbuf_bytes.len().max(4)) as u64,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    queue.write_buffer(&vbuf, 0, &vbuf_bytes);
-    let ibuf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("krkr-d3d-gpu-ib"),
-        size: (ibuf_bytes.len().max(4)) as u64,
-        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    queue.write_buffer(&ibuf, 0, &ibuf_bytes);
-
-    // Uniform buffers + bind groups per draw.
-    let mut ubufs: Vec<wgpu::Buffer> = Vec::with_capacity(batch.draws.len());
-    let mut bgs: Vec<wgpu::BindGroup> = Vec::with_capacity(batch.draws.len());
-    for (i, ub) in utexts.iter().enumerate() {
-        let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+    let need_vb = vb_bytes.len().max(4) as u64;
+    let vb_ok = gpu.batch_vb.as_ref().map(|b| b.size() >= need_vb).unwrap_or(false);
+    if !vb_ok {
+        gpu.batch_vb = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("krkr-d3d-gpu-vb"),
+            size: need_vb.max(4096),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+    }
+    let vbuf = gpu.batch_vb.as_ref().unwrap().clone();
+    queue.write_buffer(&vbuf, 0, &vb_bytes);
+    let need_ib = ib_bytes.len().max(4) as u64;
+    let ib_ok = gpu.batch_ib.as_ref().map(|b| b.size() >= need_ib).unwrap_or(false);
+    if !ib_ok {
+        gpu.batch_ib = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("krkr-d3d-gpu-ib"),
+            size: need_ib.max(4096),
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+    }
+    let ibuf = gpu.batch_ib.as_ref().unwrap().clone();
+    queue.write_buffer(&ibuf, 0, &ib_bytes);
+    // Dynamic-offset uniform buffer: all draws share one large buffer written once per frame.
+    let need_ub = (draw_count * UB_STRIDE).max(UB_STRIDE) as u64;
+    let ub_ok = gpu.batch_ub.as_ref().map(|b| b.size() >= need_ub).unwrap_or(false);
+    if !ub_ok {
+        gpu.batch_ub = Some(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("krkr-d3d-gpu-ub"),
-            size: 64,
+            size: need_ub.max(UB_STRIDE as u64 * 256),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-        queue.write_buffer(&ubuf, 0, ub);
-        let mask_view = metas[i].mask.as_ref().unwrap_or(&blank);
+        }));
+        // A new uniform buffer requires new bind groups.
+        gpu.batch_bg_cache.clear();
+    }
+    let ubuf = gpu.batch_ub.as_ref().unwrap().clone();
+    queue.write_buffer(&ubuf, 0, &ub_bytes);
+
+    // Bind groups are cached only by stable texture/mask key; per-frame uniform contents are no longer part of the key.
+    let mut bgs = std::mem::take(&mut gpu.scratch_bgs);
+    bgs.clear();
+    bgs.reserve(draw_count);
+    for d in batch.draws.iter() {
+        let key = d.key;
+        if let Some(bg) = gpu.batch_bg_cache.get(&key) {
+            bgs.push(bg.clone());
+            continue;
+        }
+        let mask_view = d.mask.as_ref().unwrap_or(&blank);
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("krkr-d3d-gpu-bg"),
-            layout: &pipelines.layout,
+            layout: &layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&metas[i].texture),
+                    resource: wgpu::BindingResource::TextureView(&d.texture),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&pipelines.sampler),
+                    resource: wgpu::BindingResource::Sampler(&sampler),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: ubuf.as_entire_binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &ubuf,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(64),
+                    }),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -1356,7 +1492,10 @@ fn execute_batch(
                 },
             ],
         });
-        ubufs.push(ubuf);
+        if gpu.batch_bg_cache.len() >= 1024 {
+            gpu.batch_bg_cache.clear();
+        }
+        gpu.batch_bg_cache.insert(key, bg.clone());
         bgs.push(bg);
     }
 
@@ -1432,31 +1571,37 @@ fn execute_batch(
                 occlusion_query_set: None,
             });
             pass.set_vertex_buffer(0, vbuf.slice(..));
-            pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+            pass.set_index_buffer(
+                ibuf.slice(..),
+                if use_u16 { wgpu::IndexFormat::Uint16 } else { wgpu::IndexFormat::Uint32 },
+            );
             for k in i..end {
-                let m = &metas[k];
-                let (pipelines_arr, idx) = match m.blend {
-                    BlendKind::Mesh(idx) => (&pipelines.mesh, idx),
-                    BlendKind::Rm(idx) => (&pipelines.rm, idx),
+                let (blend, first_index, index_count) = metas[k];
+                let (pipelines_arr, idx) = match blend {
+                    BlendKind::Mesh(idx) => (&mesh_pipes, idx),
+                    BlendKind::Rm(idx) => (&rm_pipes, idx),
                 };
                 let Some(pipe) = pipelines_arr.get(idx) else {
                     continue;
                 };
                 pass.set_pipeline(pipe);
-                pass.set_bind_group(0, &bgs[k], &[]);
-                pass.draw_indexed(
-                    m.first_index..m.first_index + m.index_count,
-                    0,
-                    0..1,
-                );
+                pass.set_bind_group(0, &bgs[k], &[(k * UB_STRIDE) as u32]);
+                pass.draw_indexed(first_index..first_index + index_count, 0, 0..1);
             }
         }
         i = end;
     }
-    queue.submit(Some(encoder.finish()));
-    // Keep buffers alive until submit (they are consumed here).
-    drop(ubufs);
-    Ok(())
+    let _cl = encoder.finish();
+    gpu.scratch_vb = vb_bytes;
+    gpu.scratch_ib = ib_bytes;
+    gpu.scratch_ub = ub_bytes;
+    gpu.scratch_bgs = bgs;
+    gpu.scratch_meta = metas;
+    if defer_submit {
+        return Ok(Some(_cl));
+    }
+    queue.submit(Some(_cl));
+    Ok(None)
 }
 
 fn compose_gpu_to(
@@ -1470,6 +1615,8 @@ fn compose_gpu_to(
     oh: u32,
     crossfade: bool,
     include_system_layer: bool,
+    defer_submit: bool,
+    pending: &mut Option<wgpu::CommandBuffer>,
 ) -> Result<(), TjsThrow> {
     gpu.ensure(host);
     gpu.frame_no = gpu.frame_no.wrapping_add(1);
@@ -1492,7 +1639,8 @@ fn compose_gpu_to(
         )
     };
 
-    let mut batch = GpuBatch::new();
+    let mut batch = std::mem::take(&mut gpu.batch);
+    batch.reset();
     // Prepare/clear output target texture outside cache borrows.
     match out_target {
         TargetKey::Out => {
@@ -1549,6 +1697,9 @@ fn compose_gpu_to(
             if prev.width == ow && prev.height == oh && progress < 1.0 {
                 let p = progress.clamp(0.0, 1.0) as f32;
                 let (verts, indices) = upload_fullscreen_quad();
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                use std::hash::{Hash, Hasher};
+                (0x5a5a_u64, ow, oh).hash(&mut h);
                 batch.push(GpuDraw {
                     target: out_target,
                     blend: BlendKind::Mesh(mesh_pipeline_index(0)),
@@ -1561,12 +1712,15 @@ fn compose_gpu_to(
                     color_modulation: [1.0; 4],
                     method: -1.0,
                     target_size: (ow, oh),
+                    key: h.finish(),
                 });
             }
         }
     }
     record_video_overlays(vm, win, host, gpu, &mut batch, out_target, ow, oh);
-    execute_batch(host, gpu, &batch, out_target, &out_view, ow, oh)?;
+    let exec_res = execute_batch(host, gpu, &batch, out_target, &out_view, ow, oh, defer_submit);
+    gpu.batch = batch;
+    *pending = exec_res?;
     Ok(())
 }
 
@@ -1607,12 +1761,26 @@ pub(super) fn d3d_gpu_render(
         return false;
     };
     let mut gpu = gpu_rc.borrow_mut();
-    let r = compose_gpu_to(vm, win, dev, host, &mut gpu, TargetKey::Out, ow, oh, true, true);
+    let mut pending = None;
+    let r = compose_gpu_to(
+        vm,
+        win,
+        dev,
+        host,
+        &mut gpu,
+        TargetKey::Out,
+        ow,
+        oh,
+        true,
+        true,
+        true,
+        &mut pending,
+    );
     if r.is_err() {
         return false;
     }
     if let Some(frame) = &gpu.frame {
-        host.present_frame(frame);
+        host.present_frame_with(frame, pending.take());
         true
     } else {
         false
@@ -1632,7 +1800,11 @@ pub(super) fn d3d_gpu_capture(
     let (ow, oh) = device_size(vm, dev)?;
     let gpu_rc = gpu_state_for(vm, dev)?;
     let mut gpu = gpu_rc.borrow_mut();
-    compose_gpu_to(vm, win, dev, host, &mut gpu, TargetKey::Out, ow, oh, true, true).ok()?;
+    let mut pending = None;
+    compose_gpu_to(
+        vm, win, dev, host, &mut gpu, TargetKey::Out, ow, oh, true, true, false, &mut pending,
+    )
+    .ok()?;
     let frame = gpu.frame.as_ref()?;
     let mut px = host.read_frame(frame)?;
     for p in px.chunks_exact_mut(4) {
@@ -1656,7 +1828,11 @@ pub(super) async fn d3d_gpu_capture_async(
     let gpu_rc = gpu_state_for(vm, dev)?;
     let frame = {
         let mut gpu = gpu_rc.borrow_mut();
-        compose_gpu_to(vm, win, dev, host, &mut gpu, TargetKey::Out, ow, oh, true, true).ok()?;
+        let mut pending = None;
+        compose_gpu_to(
+            vm, win, dev, host, &mut gpu, TargetKey::Out, ow, oh, true, true, false, &mut pending,
+        )
+        .ok()?;
         gpu.frame.as_ref()?.clone()
     };
     let mut px = host.read_frame_async(&frame).await?;
@@ -1700,6 +1876,7 @@ pub(super) fn d3d_gpu_capture_pixels(
     }
     let gpu_rc = gpu_state_for(vm, dev)?;
     let mut gpu = gpu_rc.borrow_mut();
+    let mut pending = None;
     compose_gpu_to(
         vm,
         win,
@@ -1711,6 +1888,8 @@ pub(super) fn d3d_gpu_capture_pixels(
         oh,
         false,
         include_system_layer,
+        false,
+        &mut pending,
     )
     .ok()?;
     let frame = gpu.frame.as_ref()?;
@@ -1736,5 +1915,9 @@ pub(super) fn d3d_gpu_snapshot_prev(vm: &mut Vm, win: ObjId, dev: ObjId) -> bool
         return false;
     };
     let mut gpu = gpu_rc.borrow_mut();
-    compose_gpu_to(vm, win, dev, &host, &mut gpu, TargetKey::Prev, ow, oh, false, true).is_ok()
+    let mut pending = None;
+    compose_gpu_to(
+        vm, win, dev, &host, &mut gpu, TargetKey::Prev, ow, oh, false, true, false, &mut pending,
+    )
+    .is_ok()
 }

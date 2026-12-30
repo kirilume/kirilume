@@ -2019,6 +2019,9 @@ pub fn try_render_gpu_frame(_vm: &mut Vm) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn try_render_gpu_frame(vm: &mut Vm) -> bool {
     let Some(win) = active_window_id(vm) else {
+        if std::env::var_os("KRKR_RS_DEBUG_GPU_LAYERS").is_some() {
+            eprintln!("[path] no active window");
+        }
         return false;
     };
     let dev = vm
@@ -2028,17 +2031,39 @@ pub fn try_render_gpu_frame(vm: &mut Vm) -> bool {
     if let Some(dev) = dev {
         if let Some(ops) = crate::classes::window::window_draw_device_ops(vm, dev) {
             let Some(host) = crate::render::wgpu_ctx::ensure() else {
+                if std::env::var_os("KRKR_RS_DEBUG_GPU_LAYERS").is_some() {
+                    eprintln!("[path] wgpu ensure failed (dev branch)");
+                }
                 return false;
             };
             layers_before_completion(vm, win);
+            if std::env::var_os("KRKR_RS_DEBUG_GPU_LAYERS").is_some() {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static N: AtomicU64 = AtomicU64::new(0);
+                let n = N.fetch_add(1, Ordering::Relaxed);
+                if n % 60 == 0 {
+                    eprintln!("[path] draw_device gpu_render n={}", n);
+                }
+            }
             return ops.gpu_render(vm, win, dev, &host);
         }
     }
     let Some(host) = crate::render::wgpu_ctx::ensure() else {
+        if std::env::var_os("KRKR_RS_DEBUG_GPU_LAYERS").is_some() {
+            eprintln!("[path] wgpu ensure failed (layers branch)");
+        }
         return false;
     };
     layers_before_completion(vm, win);
     let (aw, ah) = window_canvas_size(vm, win);
+    if std::env::var_os("KRKR_RS_DEBUG_GPU_LAYERS").is_some() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        if n % 60 == 0 {
+            eprintln!("[path] wgpu_layers render_window_frame n={}", n);
+        }
+    }
     crate::render::wgpu_layers::render_window_frame(vm, win, &host, aw, ah, true).is_some()
 }
 

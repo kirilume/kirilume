@@ -88,9 +88,34 @@ fn compile_with_mode(
     // The top-level context is like TJS2's ctTopLevel: `var` becomes a member
     // of `this` (the global object), but catch bindings are still local slots.
     let entry = c.compile_function("<main>", Vec::new(), false, &stmts, true)?;
+    let Compiler { functions: raw_functions, classes } = c;
+    let mut functions = Vec::with_capacity(raw_functions.len());
+    for raw in &raw_functions {
+        let lowered = crate::frontend::lower::lower_function(&crate::frontend::lower::LowerInput {
+            local_count: raw.local_count,
+            collapse_param: raw.collapse_param,
+            unnamed_rest_base: raw.unnamed_rest_base,
+            code: &raw.code,
+            handlers: &raw.handlers,
+            out_calls: &raw.out_calls,
+            classes: &classes,
+        })?;
+        functions.push(Rc::new(FunctionProto {
+            name: raw.name.clone(),
+            params: raw.params.clone(),
+            collapse_param: raw.collapse_param,
+            unnamed_rest_base: raw.unnamed_rest_base,
+            local_count: raw.local_count,
+            reg: lowered.reg,
+            handlers: lowered.handlers,
+            out_calls: lowered.out_calls,
+            nested_decls: raw.nested_decls.clone(),
+            nested_props: raw.nested_props.clone(),
+        }));
+    }
     Ok(Program {
-        functions: c.functions,
-        classes: c.classes,
+        functions,
+        classes,
         entry,
     })
 }
@@ -490,8 +515,21 @@ fn strip_class_nested_funcs(stmt: &Stmt, out: &mut Vec<Stmt>) -> Stmt {
     }
 }
 
+struct RawFunction {
+    name: String,
+    params: Vec<String>,
+    collapse_param: Option<u32>,
+    unnamed_rest_base: u32,
+    local_count: u32,
+    code: Vec<Op>,
+    handlers: Vec<TryHandler>,
+    out_calls: HashMap<u32, Vec<(u32, u32)>>,
+    nested_decls: Vec<(String, u32)>,
+    nested_props: Vec<PropertyTemplate>,
+}
+
 struct Compiler {
-    functions: Vec<Rc<FunctionProto>>,
+    functions: Vec<RawFunction>,
     classes: Vec<ClassTemplate>,
 }
 
@@ -569,7 +607,7 @@ impl Compiler {
             0
         };
         let idx = self.functions.len() as u32;
-        self.functions.push(Rc::new(FunctionProto {
+        self.functions.push(RawFunction {
             name: name.to_string(),
             params: param_names,
             collapse_param,
@@ -580,7 +618,7 @@ impl Compiler {
             out_calls: ctx.out_calls,
             nested_decls: ctx.nested_decls,
             nested_props: ctx.nested_props,
-        }));
+        });
         Ok(idx)
     }
 
@@ -1406,7 +1444,7 @@ impl Compiler {
         ictx.emit(Op::ConstVoid);
         ictx.emit(Op::Return);
         let init_idx = self.functions.len() as u32;
-        self.functions.push(Rc::new(FunctionProto {
+        self.functions.push(RawFunction {
             name: format!("{} (init)", name),
             params: Vec::new(),
             collapse_param: None,
@@ -1417,7 +1455,7 @@ impl Compiler {
             out_calls: ictx.out_calls,
             nested_decls: ictx.nested_decls,
             nested_props: ictx.nested_props,
-        }));
+        });
 
         // A class only defines a constructor member when the class body
         // declares a function named after the class. Without one, `new`
@@ -1454,7 +1492,7 @@ impl Compiler {
                 0
             };
             let idx = self.functions.len() as u32;
-            self.functions.push(Rc::new(FunctionProto {
+            self.functions.push(RawFunction {
                 name: name.to_string(),
                 params: param_names,
                 collapse_param,
@@ -1465,7 +1503,7 @@ impl Compiler {
                 out_calls: cctx.out_calls,
                 nested_decls: cctx.nested_decls,
                 nested_props: cctx.nested_props,
-            }));
+            });
             Some(idx)
         } else {
             None
@@ -1494,7 +1532,7 @@ impl Compiler {
             bctx.emit(Op::LoadLocal(arr));
             bctx.emit(Op::Return);
             let idx = self.functions.len() as u32;
-            self.functions.push(Rc::new(FunctionProto {
+            self.functions.push(RawFunction {
                 name: format!("{} (bases)", name),
                 params: Vec::new(),
                 collapse_param: None,
@@ -1505,7 +1543,7 @@ impl Compiler {
                 out_calls: bctx.out_calls,
                 nested_decls: bctx.nested_decls,
                 nested_props: bctx.nested_props,
-            }));
+            });
             Some(idx)
         };
         let tpl_idx = self.classes.len() as u32;
@@ -2494,7 +2532,7 @@ mod tmp_compile_dump {
             println!("  methods={:?}", methods);
             if let Some(ctor) = c.ctor {
                 let f = program.function(ctor).unwrap();
-                println!("  ctor={} code_len={}", f.name, f.code.len());
+                println!("  ctor={} code_len={}", f.name, f.reg.code.len());
             }
         }
     }

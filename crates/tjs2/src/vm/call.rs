@@ -60,14 +60,14 @@ impl Vm {
         }
         let target = match self.arena.get(id).map(|o| &o.data) {
             Some(ObjectData::Closure(fo)) => match &fo.code {
-                FunctionCode::Stack(proto) => {
+                FunctionCode::Reg(proto) => {
                     Some(Target::Stack(proto.clone(), fo.this_obj, fo.super_class))
                 }
                 FunctionCode::Legacy(ctx) => {
                     Some(Target::Legacy(ctx.clone(), fo.this_obj, fo.canonical))
                 }
             },
-            Some(ObjectData::Class(cd)) => Some(Target::Class(cd.clone())),
+            Some(ObjectData::Class(cd)) => Some(Target::Class((**cd).clone())),
             Some(ObjectData::NativeFunction { func, this_obj }) => {
                 Some(Target::Native(*func, *this_obj))
             }
@@ -114,7 +114,7 @@ impl Vm {
                 let this_id = cd.this_obj.or(this).unwrap_or(self.globals);
                 let class_id = cd.canonical.unwrap_or(id);
                 let real_cd = match self.arena.get(class_id).map(|o| &o.data) {
-                    Some(ObjectData::Class(c)) => c.clone(),
+                    Some(ObjectData::Class(c)) => (**c).clone(),
                     _ => cd,
                 };
                 self.class_init_on_this(class_id, &real_cd, this_id)?;
@@ -166,6 +166,31 @@ impl Vm {
         let receiver_is_class = self.is_class_object(receiver);
         match hit.slot {
             PropSlot::Data(v) => {
+                // Fast path: plain register-VM script closure. Property objects
+                // and legacy property contexts are never FunctionCode::Reg, so
+                // no property getter/binding checks are needed.
+                if let Value::Object(fid) = &v {
+                    let fid = *fid;
+                    let info = match self.arena.get(fid) {
+                        Some(o) if !o.invalidated => match &o.data {
+                            ObjectData::Closure(fo) => match &fo.code {
+                                FunctionCode::Reg(proto) => Some((
+                                    proto.clone(),
+                                    fo.this_obj,
+                                    fo.super_class,
+                                )),
+                                _ => None,
+                            },
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some((proto, bound_this, super_class)) = info {
+                        let call_this = bound_this.or(Some(default_this));
+                        let r = self.invoke(&proto, call_this, super_class, args, Some(fid))?;
+                        return Ok((r, Vec::new()));
+                    }
+                }
                 // A stored legacy property context acts like a callable
                 // property: invoke its getter and call the resulting value
                 // (TJSTryFuncCallViaPropGet).
@@ -241,6 +266,118 @@ impl Vm {
         self.call_this_method_out_ex(this_id, name, args, true)
     }
 
+    pub(super) fn reg_closure_call_info(
+        &self,
+        fid: ObjId,
+    ) -> Option<(Rc<FunctionProto>, Option<ObjId>, Option<ObjId>)> {
+        match self.arena.get(fid) {
+            Some(o) if !o.invalidated => match &o.data {
+                ObjectData::Closure(fo) => match &fo.code {
+                    FunctionCode::Reg(proto) => {
+                        Some((proto.clone(), fo.this_obj, fo.super_class))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Resolve an own register-VM script closure member for the this-proxy
+    /// fast call path.
+    pub(super) fn this_reg_closure_target(
+        &self,
+        this_id: ObjId,
+        name: &str,
+    ) -> Option<(ObjId, Rc<FunctionProto>, Option<ObjId>, Option<ObjId>)> {
+        let o = self.arena.get(this_id)?;
+        if o.invalidated
+            || matches!(o.data, ObjectData::Class(_))
+            || matches!(
+                &o.data,
+                ObjectData::Closure(fo)
+                    if matches!(
+                        &fo.code,
+                        FunctionCode::Legacy(c)
+                            if c.context_type == LegacyContextType::Class
+                    )
+            )
+        {
+            return None;
+        }
+        let PropSlot::Data(Value::Object(fid)) = o.props.get(name)? else {
+            return None;
+        };
+        let fid = *fid;
+        let (proto, bound, sup) = self.reg_closure_call_info(fid)?;
+        Some((fid, proto, bound, sup))
+    }
+
+    /// Resolve a member register-VM script closure on an ordinary receiver for
+    /// the method-call fast path.
+    pub(super) fn member_reg_closure_target(
+        &mut self,
+        receiver: ObjId,
+        name: &str,
+    ) -> Option<(ObjId, Rc<FunctionProto>, Option<ObjId>, Option<ObjId>)> {
+        let fid = match self.member_closure_probe(receiver, name) {
+            Some(fid) => fid,
+            None => {
+                if self.is_class_object(receiver) {
+                    return None;
+                }
+                let hit = self.resolve_member(receiver, name).ok()??;
+                match hit.slot {
+                    PropSlot::Data(Value::Object(fid)) => fid,
+                    _ => return None,
+                }
+            }
+        };
+        let (proto, bound, sup) = self.reg_closure_call_info(fid)?;
+        Some((fid, proto, bound, sup))
+    }
+
+    /// Direct own-property / meta-class probe for a data member holding an
+    /// object (the common script method / closure shape). Returns `None` when
+    /// the fast tables cannot answer — class-object receivers, classes with
+    /// pending lazy base binding, or a name held only by a non-data slot or an
+    /// inherited base — so the caller falls back to full member resolution.
+    pub(crate) fn member_closure_probe(&self, receiver: ObjId, name: &str) -> Option<ObjId> {
+        let o = self.arena.get(receiver)?;
+        let is_class = matches!(o.data, ObjectData::Class(_))
+            || matches!(
+                &o.data,
+                ObjectData::Closure(fo)
+                    if matches!(
+                        &fo.code,
+                        FunctionCode::Legacy(c)
+                            if c.context_type == LegacyContextType::Class
+                    )
+            );
+        if is_class {
+            return None;
+        }
+        let meta_obj = o.meta.and_then(|m| self.arena.get(m));
+        if let Some(mo) = meta_obj {
+            if let ObjectData::Class(cd) = &mo.data {
+                // Lazy base binding must run before member lookup is trusted.
+                if cd.base_init.is_some() && !cd.bases_resolved && !cd.bases_resolving {
+                    return None;
+                }
+            }
+        }
+        if let Some(PropSlot::Data(Value::Object(fid))) = o.props.get(name) {
+            return Some(*fid);
+        }
+        if let Some(PropSlot::Data(Value::Object(fid))) =
+            meta_obj.and_then(|mo| mo.props.get(name))
+        {
+            return Some(*fid);
+        }
+        None
+    }
+
     pub(crate) fn call_this_method_out_ex(
         &mut self,
         this_id: ObjId,
@@ -249,6 +386,39 @@ impl Vm {
         result_needed: bool,
     ) -> Result<(Value, Vec<(usize, Value)>), TjsThrow> {
         let globals = self.globals;
+        // Fast path: own data member on an ordinary object holding a plain
+        // register-VM script closure (e.g. global function calls).
+        let fast = {
+            match self.arena.get(this_id) {
+                Some(o)
+                    if !o.invalidated
+                        && !matches!(o.data, ObjectData::Class(_))
+                        && !matches!(
+                            &o.data,
+                            ObjectData::Closure(fo)
+                                if matches!(
+                                    &fo.code,
+                                    FunctionCode::Legacy(c)
+                                        if c.context_type == LegacyContextType::Class
+                                )
+                        ) =>
+                {
+                    if let Some(PropSlot::Data(Value::Object(fid))) = o.props.get(name) {
+                        let fid = *fid;
+                        self.reg_closure_call_info(fid)
+                            .map(|(p, b, s)| (fid, p, b, s))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some((fid, proto, bound_this, super_class)) = fast {
+            let call_this = bound_this.or(Some(this_id));
+            let r = self.invoke(&proto, call_this, super_class, args, Some(fid))?;
+            return Ok((r, Vec::new()));
+        }
         self.ensure_valid(this_id)?;
         if let Some(hit) = self.resolve_member(this_id, name)? {
             return self.call_member_slot_out(this_id, hit, name, args, None, result_needed);
@@ -448,7 +618,7 @@ impl Vm {
                 }
                 match &o.data {
                     ObjectData::Closure(fo) => match &fo.code {
-                        FunctionCode::Stack(_) => name == "Function",
+                        FunctionCode::Reg(_) => name == "Function",
                         FunctionCode::Legacy(ctx) => match ctx.context_type {
                             LegacyContextType::Function | LegacyContextType::ExprFunction => {
                                 name == "Function"

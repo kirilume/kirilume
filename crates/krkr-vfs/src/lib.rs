@@ -63,9 +63,14 @@ impl ReadAt for FileReadAt {
             .map_err(|_| "XP3 file lock poisoned".to_string())?;
         f.seek(SeekFrom::Start(offset))
             .map_err(|e| format!("XP3 seek failed: {}", e))?;
-        let mut buf = vec![0u8; size];
-        f.read_exact(&mut buf)
+        let mut buf = Vec::with_capacity(size);
+        f.by_ref()
+            .take(size as u64)
+            .read_to_end(&mut buf)
             .map_err(|e| format!("XP3 read failed: {}", e))?;
+        if buf.len() != size {
+            return Err("XP3 read failed: unexpected end of file".to_string());
+        }
         Ok(buf)
     }
 }

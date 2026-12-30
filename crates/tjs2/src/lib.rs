@@ -35,7 +35,10 @@ pub mod legacy;
 pub mod vm;
 
 pub use arena::{Arena, ObjId};
-pub use bytecode::{Argc, BinOp, CallArgKind, ClassTemplate, FunctionProto, Op, Program, TryHandler, UnOp};
+pub use bytecode::{
+    Argc, BinOp, CallArgKind, CallSpec, ClassTemplate, FunctionProto, Instr, Op, Program, PropDef,
+    RegCode, RegOp, TryHandler, UnOp,
+};
 pub use compiler::{compile, compile_expression};
 pub use error::{CompileError, TjsThrow};
 pub use native::{

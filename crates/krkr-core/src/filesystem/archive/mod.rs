@@ -4,7 +4,8 @@
 //! index blocks (raw or zlib-compressed), `File`/`info`/`segm`/`adlr` chunks,
 //! UTF-16LE storage names and per-segment raw/zlib decoding.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -33,8 +34,12 @@ pub fn is_xp3(bytes: &[u8]) -> bool {
 
 /// Inflate a zlib stream (used by XP3 compressed segments and PNG/GZ data).
 pub fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut decoder = flate2::read::ZlibDecoder::new(data);
-    let mut out = Vec::new();
+    inflate_zlib_with_capacity(data, 0)
+}
+
+fn inflate_zlib_with_capacity(data: &[u8], capacity: usize) -> Result<Vec<u8>, String> {
+    let mut decoder = flate2::bufread::ZlibDecoder::new(data);
+    let mut out = Vec::with_capacity(capacity);
     decoder
         .read_to_end(&mut out)
         .map_err(|e| format!("zlib inflate failed: {}", e))?;
@@ -91,18 +96,118 @@ pub struct Xp3Entry {
 pub struct Xp3Archive {
     source: Arc<dyn ReadAt>,
     entries: Vec<Xp3Entry>,
-    lower_index: HashMap<String, usize>,
+    lower_index: HashMap<String, usize, BuildHasherDefault<FxHasher>>,
+    /// Lowercased directory prefixes (including trailing '/') of all entries.
+    /// Used to skip archive mounts that cannot contain a prefixed lookup.
+    dir_prefixes: HashSet<Box<[u8]>, BuildHasherDefault<FxHasher>>,
 }
 
-fn normalize(name: &str) -> String {
-    let mut s = name.replace('\\', "/");
-    while let Some(rest) = s.strip_prefix("./") {
-        s = rest.to_string();
+/// Fast non-cryptographic hasher for archive name lookups.
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
     }
-    while let Some(rest) = s.strip_prefix('/') {
-        s = rest.to_string();
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517cc1b727220a95);
+        }
+        self.0 = h;
     }
-    s
+}
+
+/// True for non-ASCII chars in blocks with no lowercase mappings (CJK
+/// ideographs, kana, hangul, CJK punctuation/symbols), letting archive lookups
+/// skip the Unicode case tables for Japanese/Chinese file names.
+#[inline]
+fn is_caseless_wide(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3000..=0x30FF
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF61..=0xFF9F
+    )
+}
+
+/// Strip leading `./` and `/` (with backslashes treated as separators).
+fn strip_name_prefix(name: &str) -> &str {
+    let bytes = name.as_bytes();
+    let mut start = 0usize;
+    while start + 1 < bytes.len()
+        && bytes[start] == b'.'
+        && (bytes[start + 1] == b'/' || bytes[start + 1] == b'\\')
+    {
+        start += 2;
+    }
+    while start < bytes.len() && (bytes[start] == b'/' || bytes[start] == b'\\') {
+        start += 1;
+    }
+    &name[start..]
+}
+
+/// Normalize an archive-internal name (separators, leading ./ and /) and
+/// lowercase it into buf. Returns None when a char needs full Unicode case
+/// mapping or the output does not fit; callers fall back to normalize_lower.
+fn normalize_lower_into(name: &str, buf: &mut [u8]) -> Option<usize> {
+    let mut len = 0usize;
+    for c in strip_name_prefix(name).chars() {
+        if c.is_ascii() {
+            if len == buf.len() {
+                return None;
+            }
+            buf[len] = if c == '\\' {
+                b'/'
+            } else {
+                (c as u8).to_ascii_lowercase()
+            };
+            len += 1;
+        } else if is_caseless_wide(c) {
+            let n = c.len_utf8();
+            if len + n > buf.len() {
+                return None;
+            }
+            c.encode_utf8(&mut buf[len..]);
+            len += n;
+        } else {
+            return None;
+        }
+    }
+    Some(len)
+}
+
+fn normalize_lower(name: &str) -> String {
+    let rest = strip_name_prefix(name);
+    let mut out = String::with_capacity(rest.len());
+    for c in rest.chars() {
+        if c.is_ascii() {
+            out.push((if c == '\\' {
+                '/'
+            } else {
+                c.to_ascii_lowercase()
+            }) as char);
+        } else if is_caseless_wide(c) {
+            out.push(c);
+        } else {
+            // Full Unicode lowercase for the whole separator-normalised name.
+            let mut s = String::with_capacity(rest.len());
+            for c in rest.chars() {
+                s.push(if c == '\\' { '/' } else { c });
+            }
+            return s.to_lowercase();
+        }
+    }
+    out
 }
 
 fn read_u16(d: &[u8], off: usize) -> Option<u16> {
@@ -218,7 +323,7 @@ impl Xp3Archive {
                     let slice = source
                         .read_range(start, csize)
                         .map_err(|_| "truncated XP3 compressed index".to_string())?;
-                    let raw = inflate_zlib(&slice)?;
+                    let raw = inflate_zlib_with_capacity(&slice, rsize)?;
                     if raw.len() != rsize {
                         return Err(format!(
                             "XP3 index size mismatch ({} != {})",
@@ -300,15 +405,27 @@ impl Xp3Archive {
             stream_pos = next_stream_pos;
         }
 
-        let mut lower_index: HashMap<String, usize> =
-            HashMap::with_capacity(entries.len());
+        let mut lower_index: HashMap<String, usize, BuildHasherDefault<FxHasher>> =
+            HashMap::with_capacity_and_hasher(entries.len(), BuildHasherDefault::default());
+        let mut dir_prefixes: HashSet<Box<[u8]>, BuildHasherDefault<FxHasher>> =
+            HashSet::with_capacity_and_hasher(entries.len(), BuildHasherDefault::default());
         for (i, e) in entries.iter().enumerate() {
-            lower_index.insert(normalize(&e.name).to_lowercase(), i);
+            let key = normalize_lower(&e.name);
+            for (pos, b) in key.bytes().enumerate() {
+                if b == b'/' {
+                    let prefix = &key.as_bytes()[..=pos];
+                    if !dir_prefixes.contains(prefix) {
+                        dir_prefixes.insert(prefix.into());
+                    }
+                }
+            }
+            lower_index.insert(key, i);
         }
         Ok(Xp3Archive {
             source,
             entries,
             lower_index,
+            dir_prefixes,
         })
     }
 
@@ -324,11 +441,35 @@ impl Xp3Archive {
         &self.entries
     }
 
+    /// True when at least one entry lives under the given directory prefix
+    /// (prefix ends with '/', compared case-insensitively).
+    pub fn has_dir_prefix(&self, prefix: &str) -> bool {
+        let mut stack = [0u8; 256];
+        match normalize_lower_into(prefix, &mut stack) {
+            Some(len) => self.dir_prefixes.contains(&stack[..len]),
+            None => {
+                let key = normalize_lower(prefix);
+                self.dir_prefixes.contains(key.as_bytes())
+            }
+        }
+    }
+
     pub fn find(&self, name: &str) -> Option<&Xp3Entry> {
-        let key = normalize(name).to_lowercase();
-        self.lower_index
-            .get(&key)
-            .and_then(|&i| self.entries.get(i))
+        let mut stack = [0u8; 256];
+        let idx = match normalize_lower_into(name, &mut stack) {
+            Some(len) => {
+                let key = match std::str::from_utf8(&stack[..len]) {
+                    Ok(k) => k,
+                    Err(_) => return None,
+                };
+                self.lower_index.get(key).copied()
+            }
+            None => {
+                let key = normalize_lower(name);
+                self.lower_index.get(key.as_str()).copied()
+            }
+        }?;
+        self.entries.get(idx)
     }
 
     pub fn exists(&self, name: &str) -> bool {
@@ -343,7 +484,39 @@ impl Xp3Archive {
     }
 
     pub fn read_entry(&self, entry: &Xp3Entry) -> Result<Vec<u8>, String> {
-        self.read_entry_filtered(entry, |_, _, _| Ok(()))
+        let mut out = Vec::with_capacity(entry.org_size as usize);
+        for seg in entry.segments.as_slice() {
+            let size = usize::try_from(seg.arc_size)
+                .map_err(|_| "XP3 segment size overflow".to_string())?;
+            let bytes = self
+                .source
+                .read_range(seg.start as u64, size)
+                .map_err(|_| "XP3 segment out of range".to_string())?;
+            if seg.compressed {
+                let start_len = out.len();
+                let mut decoder = flate2::bufread::ZlibDecoder::new(bytes.as_slice());
+                decoder
+                    .read_to_end(&mut out)
+                    .map_err(|e| format!("zlib inflate failed: {}", e))?;
+                let got = (out.len() - start_len) as u64;
+                if got != seg.org_size {
+                    return Err(format!(
+                        "XP3 segment size mismatch ({} != {})",
+                        got, seg.org_size
+                    ));
+                }
+            } else {
+                if bytes.len() as u64 != seg.org_size {
+                    return Err(format!(
+                        "XP3 raw segment size mismatch ({} != {})",
+                        bytes.len(),
+                        seg.org_size
+                    ));
+                }
+                out.extend_from_slice(&bytes);
+            }
+        }
+        Ok(out)
     }
 
     /// Read an entry segment by segment, invoking `filter(file_hash, offset,
@@ -368,7 +541,7 @@ impl Xp3Archive {
                 .read_range(seg.start as u64, size)
                 .map_err(|_| "XP3 segment out of range".to_string())?;
             let mut chunk = if seg.compressed {
-                let raw = inflate_zlib(&bytes)?;
+                let raw = inflate_zlib_with_capacity(&bytes, seg.org_size as usize)?;
                 if raw.len() as u64 != seg.org_size {
                     return Err(format!(
                         "XP3 segment size mismatch ({} != {})",
@@ -431,6 +604,24 @@ mod tests {
     fn magic_detection() {
         assert!(is_xp3(XP3_MAGIC));
         assert!(!is_xp3(b"not xp3"));
+    }
+
+    #[test]
+    fn normalize_lower_matches_unicode_fallback() {
+        assert_eq!(normalize_lower("Sub\\Dir/File.TXT"), "sub/dir/file.txt");
+        assert_eq!(normalize_lower("././A/B"), "a/b");
+        assert_eq!(normalize_lower("/A/B"), "a/b");
+        assert_eq!(normalize_lower("voice/ひよこ/カスタム_74.TJS"), "voice/ひよこ/カスタム_74.tjs");
+        let mut buf = [0u8; 256];
+        for s in ["Sub\\Dir/File.TXT", "voice/ひよこ/カスタム_74.TJS", "É", "Straße"] {
+            let fast = normalize_lower_into(s, &mut buf)
+                .map(|len| std::str::from_utf8(&buf[..len]).unwrap().to_string());
+            if let Some(fast) = fast {
+                assert_eq!(fast, normalize_lower(s), "fast path mismatch for {}", s);
+            } else {
+                assert_eq!(normalize_lower(s), s.to_lowercase(), "fallback mismatch for {}", s);
+            }
+        }
     }
 
     #[test]

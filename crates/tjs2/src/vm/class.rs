@@ -53,7 +53,7 @@ impl Vm {
         };
         match target {
             Some(Target::Closure(fo)) => match fo.code.clone() {
-                FunctionCode::Stack(proto) => {
+                FunctionCode::Reg(proto) => {
                     let obj = self.alloc_obj(ScriptObject::plain());
                     let r = self.invoke(&proto, Some(obj), fo.super_class, args, Some(id))?;
                     if let Value::Object(rid) = r {
@@ -148,7 +148,7 @@ impl Vm {
                     }
                     _ => None,
                 },
-                Some(ObjectData::Class(scd)) => Some(Kind::Stack(scd.clone())),
+                Some(ObjectData::Class(scd)) => Some(Kind::Stack((**scd).clone())),
                 _ => None,
             };
             match kind {
@@ -234,7 +234,7 @@ impl Vm {
                 Some(ObjectData::Closure(fo)) => fo.clone(),
                 _ => continue,
             };
-            if let FunctionCode::Stack(proto) = fo.code {
+            if let FunctionCode::Reg(proto) = fo.code {
                 self.invoke(&proto, Some(this_id), fo.super_class, Vec::new(), Some(id))?;
             }
         }
@@ -254,7 +254,7 @@ impl Vm {
         let mut resolved = Vec::new();
         self.ensure_stack_class_bases(class_id, this_id, &mut resolved)?;
         let updated = match self.arena.get(class_id).map(|o| &o.data) {
-            Some(ObjectData::Class(c)) => c.clone(),
+            Some(ObjectData::Class(c)) => (**c).clone(),
             _ => cd.clone(),
         };
         let cd = &updated;
@@ -416,7 +416,7 @@ impl Vm {
                 // class, so `super.BaseClassName(...)` can call it.
                 let cid = self.make_stack_closure(proto.clone(), primary);
                 let fo = FunctionObject {
-                    code: FunctionCode::Stack(proto),
+                    code: FunctionCode::Reg(proto),
                     this_obj: None,
                     super_class: primary,
                     canonical: Some(cid),
@@ -453,7 +453,7 @@ impl Vm {
         Ok(self.alloc_obj(ScriptObject {
             meta: None,
             props,
-            data: ObjectData::Class(cd),
+            data: ObjectData::Class(Box::new(cd)),
             class_names: Vec::new(),
             invalidated: false,
             invalidating: false,
@@ -512,7 +512,7 @@ impl Vm {
         super_class: Option<ObjId>,
     ) -> ObjId {
         let fo = FunctionObject {
-            code: FunctionCode::Stack(proto.clone()),
+            code: FunctionCode::Reg(proto.clone()),
             this_obj: None,
             super_class,
             canonical: None,
@@ -552,7 +552,7 @@ impl Vm {
     ) -> Option<ObjId> {
         let proto = self.program.function(fi)?;
         let fo = FunctionObject {
-            code: FunctionCode::Stack(proto),
+            code: FunctionCode::Reg(proto),
             this_obj: None,
             super_class,
             canonical: None,
@@ -596,7 +596,7 @@ impl Vm {
             Some(ObjectData::Closure(fo)) => fo.clone(),
             _ => return Ok(()),
         };
-        let FunctionCode::Stack(proto) = fo.code else {
+        let FunctionCode::Reg(proto) = fo.code else {
             return Ok(());
         };
         let r = self.invoke(&proto, Some(this_ctx), None, Vec::new(), Some(bid))?;
@@ -783,7 +783,7 @@ impl Vm {
             return Ok(Value::Object(inst));
         }
         if let Some(fo) = ctor {
-            if let FunctionCode::Stack(proto) = fo.code {
+            if let FunctionCode::Reg(proto) = fo.code {
                 let r = self.invoke(&proto, Some(inst), fo.super_class, args, None)?;
                 if let Value::Object(rid) = r {
                     return Ok(Value::Object(rid));

@@ -58,6 +58,10 @@ pub struct EventSystem {
     pub to_process: u64,
     pub exclusive_posted: bool,
     pub interrupting: bool,
+    /// Last host tick (ms) at which continuous handlers were delivered; used
+    /// to pace continuous handlers at the 60fps logic rate while the render
+    /// loop runs uncapped.
+    pub last_continuous_ms: Option<i64>,
 }
 
 impl EventSystem {
@@ -213,13 +217,27 @@ fn deliver_continuous(vm: &mut Vm) -> Result<bool, TjsThrow> {
     if handlers.is_empty() {
         return Ok(false);
     }
+    // E-mote animations and KAG logic are authored at ~60fps; running the
+    // continuous handlers on every uncapped render iteration multiplies their
+    // cost by the refresh rate without changing visual output.
+    {
+        let tick_now = h.borrow().tick_ms();
+        let mut hb = h.borrow_mut();
+        if let Some(last) = hb.events.last_continuous_ms {
+            if tick_now - last < 16 {
+                return Ok(false);
+            }
+        }
+        hb.events.last_continuous_ms = Some(tick_now);
+    }
     let mut ran = false;
     for f in handlers {
         if h.borrow().events.exclusive_posted {
             break;
         }
         let tick = h.borrow().tick_ms();
-        match vm.call_value(f.clone(), None, vec![Value::Integer(tick)]) {
+        let r = vm.call_value(f.clone(), None, vec![Value::Integer(tick)]);
+        match r {
             Ok(_) => ran = true,
             Err(e) => {
                 if let Some(h2) = host_handle(vm) {

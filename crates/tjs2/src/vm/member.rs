@@ -8,25 +8,64 @@ impl Vm {
         self.resolve_member_inner(start, name)
     }
 
+    /// Like `resolve_member`, but the caller has already verified that `start`
+    /// has no own slot for `name`, so the own-property probe is skipped (one
+    /// fewer name hash on the meta-class / inheritance lookup path).
+    pub(crate) fn resolve_member_no_own(&mut self, start: ObjId, name: &str) -> Result<Option<MemberHit>, TjsThrow> {
+        self.ensure_class_bases_for_lookup(start)?;
+        self.resolve_member_inner_ex(start, name, true)
+    }
+
     pub(super) fn resolve_member_inner(&mut self, start: ObjId, name: &str) -> Result<Option<MemberHit>, TjsThrow> {
+        self.resolve_member_inner_ex(start, name, false)
+    }
+
+    fn resolve_member_inner_ex(&mut self, start: ObjId, name: &str, skip_own: bool) -> Result<Option<MemberHit>, TjsThrow> {
         let start_is_class = self.is_class_object(start);
         // Fast path: own property on the starting object (the common case for
         // globals, instances and dictionaries). Avoids every heap allocation.
-        if let Some(o) = self.arena.get(start) {
-            if let Some(slot) = o.props.get(name) {
-                let skip_static = !start_is_class
-                    && match slot {
-                        PropSlot::NativeMethod(def) => def.flags.is_static,
-                        PropSlot::Accessor { is_static, .. } => *is_static,
-                        _ => false,
-                    };
-                if !skip_static {
-                    let from_class = matches!(o.data, ObjectData::Class(_))
-                        || self.is_legacy_class_ctx_data(&o.data);
-                    return Ok(Some(MemberHit {
-                        slot: slot.clone(),
-                        from_class,
-                    }));
+        if !skip_own {
+            if let Some(o) = self.arena.get(start) {
+                if let Some(slot) = o.props.get(name) {
+                    let skip_static = !start_is_class
+                        && match slot {
+                            PropSlot::NativeMethod(def) => def.flags.is_static,
+                            PropSlot::Accessor { is_static, .. } => *is_static,
+                            _ => false,
+                        };
+                    if !skip_static {
+                        let from_class = matches!(o.data, ObjectData::Class(_))
+                            || self.is_legacy_class_ctx_data(&o.data);
+                        return Ok(Some(MemberHit {
+                            slot: slot.clone(),
+                            from_class,
+                        }));
+                    }
+                }
+            }
+        }
+        // Fast path: instance member on its direct meta class (the common
+        // method/field lookup for script class instances). Avoids the general
+        // inheritance worklist when the meta class owns the member.
+        if !start_is_class {
+            let meta = self.arena.get(start).and_then(|o| o.meta);
+            if let Some(meta) = meta {
+                if let Some(mo) = self.arena.get(meta) {
+                    if let Some(slot) = mo.props.get(name) {
+                        let skip_static = match slot {
+                            PropSlot::NativeMethod(def) => def.flags.is_static,
+                            PropSlot::Accessor { is_static, .. } => *is_static,
+                            _ => false,
+                        };
+                        if !skip_static {
+                            let from_class = matches!(mo.data, ObjectData::Class(_))
+                                || self.is_legacy_class_ctx_data(&mo.data);
+                            return Ok(Some(MemberHit {
+                                slot: slot.clone(),
+                                from_class,
+                            }));
+                        }
+                    }
                 }
             }
         }
@@ -71,20 +110,22 @@ impl Vm {
                 let Some(o) = self.arena.get(cur) else {
                     continue;
                 };
-                if let Some(slot) = o.props.get(name) {
-                    let skip_static = !start_is_class
-                        && match slot {
-                            PropSlot::NativeMethod(def) => def.flags.is_static,
-                            PropSlot::Accessor { is_static, .. } => *is_static,
-                            _ => false,
-                        };
-                    if !skip_static {
-                        let from_class = matches!(o.data, ObjectData::Class(_))
-                            || self.is_legacy_class_ctx_data(&o.data);
-                        return Ok(Some(MemberHit {
-                            slot: slot.clone(),
-                            from_class,
-                        }));
+                if !(skip_own && cur == start) {
+                    if let Some(slot) = o.props.get(name) {
+                        let skip_static = !start_is_class
+                            && match slot {
+                                PropSlot::NativeMethod(def) => def.flags.is_static,
+                                PropSlot::Accessor { is_static, .. } => *is_static,
+                                _ => false,
+                            };
+                        if !skip_static {
+                            let from_class = matches!(o.data, ObjectData::Class(_))
+                                || self.is_legacy_class_ctx_data(&o.data);
+                            return Ok(Some(MemberHit {
+                                slot: slot.clone(),
+                                from_class,
+                            }));
+                        }
                     }
                 }
                 let meta = o.meta;
@@ -127,7 +168,7 @@ impl Vm {
                         FunctionCode::Legacy(ctx) => {
                             legacy_pending = Some((ctx.clone(), fo.canonical, meta));
                         }
-                        FunctionCode::Stack(_) => {
+                        FunctionCode::Reg(_) => {
                             if let Some(m) = meta {
                                 if sp >= CAP {
                                     need_slow = true;
@@ -282,7 +323,7 @@ impl Vm {
                                 canonical: fo.canonical,
                                 meta,
                             },
-                            FunctionCode::Stack(_) => {
+                            FunctionCode::Reg(_) => {
                                 if let Some(meta) = meta {
                                     next.push(meta);
                                 }
@@ -732,8 +773,10 @@ impl Vm {
     }
 
     pub fn is_member_hidden(&self, id: ObjId, name: &str) -> bool {
-        self.hidden_props
-            .contains(&(self.raw_host(id), name.to_string()))
+        !self.hidden_props.is_empty()
+            && self
+                .hidden_props
+                .contains(&(self.raw_host(id), name.to_string()))
     }
 
     pub fn function_bound_this(&self, v: &Value) -> Option<ObjId> {
@@ -951,14 +994,19 @@ impl Vm {
             Value::Object(id) => {
                 let id = *id;
                 self.ensure_valid(id)?;
-                if let Some(o) = self.arena.get(id) {
-                    if let Some(PropSlot::Data(v)) = o.props.get(name) {
-                        if !matches!(v, Value::Object(_)) {
-                            return Ok(v.clone());
-                        }
+                let own_slot = match self.arena.get(id).and_then(|o| o.props.get(name)) {
+                    Some(PropSlot::Data(v)) if !matches!(v, Value::Object(_)) => {
+                        return Ok(v.clone());
                     }
-                }
-                if let Some(hit) = self.resolve_member(id, name)? {
+                    Some(_) => true,
+                    None => false,
+                };
+                let hit = if own_slot {
+                    self.resolve_member(id, name)?
+                } else {
+                    self.resolve_member_no_own(id, name)?
+                };
+                if let Some(hit) = hit {
                     return self.member_get(id, hit);
                 }
                 if let Some(h) = self.find_class_ops(id, |o| o.get_member) {
@@ -1001,14 +1049,17 @@ impl Vm {
     /// global object).
     pub(super) fn get_this_member(&mut self, this: ObjId, name: &str) -> Result<Value, TjsThrow> {
         self.ensure_valid(this)?;
-        if let Some(o) = self.arena.get(this) {
-            if let Some(PropSlot::Data(v)) = o.props.get(name) {
-                if !matches!(v, Value::Object(_)) {
-                    return Ok(v.clone());
-                }
-            }
-        }
-        if let Some(hit) = self.resolve_member(this, name)? {
+        let own_slot = match self.arena.get(this).and_then(|o| o.props.get(name)) {
+            Some(PropSlot::Data(v)) if !matches!(v, Value::Object(_)) => return Ok(v.clone()),
+            Some(_) => true,
+            None => false,
+        };
+        let hit = if own_slot {
+            self.resolve_member(this, name)?
+        } else {
+            self.resolve_member_no_own(this, name)?
+        };
+        if let Some(hit) = hit {
             return self.member_get(this, hit);
         }
         if self.dict_global_fallback == 0 && crate::dictionary::is_dictionary_object(self, this) {

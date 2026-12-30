@@ -155,7 +155,7 @@ fn array_set_count(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow>
     Ok(())
 }
 
-fn array_get_index(vm: &mut Vm, this: ObjId, idx: &Value) -> Result<Value, TjsThrow> {
+pub(crate) fn array_get_index(vm: &mut Vm, this: ObjId, idx: &Value) -> Result<Value, TjsThrow> {
     if let Some(i) = index_key(idx) {
         let st = vm.native_state::<ArrayState>(this)?;
         let n = normalize_index(i, st.items.len());
@@ -171,7 +171,7 @@ fn array_get_index(vm: &mut Vm, this: ObjId, idx: &Value) -> Result<Value, TjsTh
     vm.get_prop_value(&Value::Object(this), &key)
 }
 
-fn array_set_index(vm: &mut Vm, this: ObjId, idx: &Value, val: Value) -> Result<(), TjsThrow> {
+pub(crate) fn array_set_index(vm: &mut Vm, this: ObjId, idx: &Value, val: Value) -> Result<(), TjsThrow> {
     if let Some(i) = index_key(idx) {
         let st = vm.native_state_mut::<ArrayState>(this)?;
         let n = normalize_index(i, st.items.len());

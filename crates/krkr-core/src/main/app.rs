@@ -621,7 +621,8 @@ impl App {
                 self.host.borrow_mut().window_px = Some((sz.width, sz.height));
             }
         }
-        if crate::classes::layer_core::try_render_gpu_frame(&mut self.vm) {
+        let gpu_ok = crate::classes::layer_core::try_render_gpu_frame(&mut self.vm);
+        if gpu_ok {
             if self.shot_path.is_some() {
                 let (w, h, canvas) =
                     crate::classes::layer_core::render_active_window_frame(&mut self.vm);
@@ -1101,7 +1102,15 @@ impl ApplicationHandler for App {
         let now = self.host.borrow().tick_ms();
         match timer::poll_events(&mut self.vm, now) {
             Ok(true) => self.host.borrow_mut().need_render = true,
-            Ok(false) => {}
+            Ok(false) => {
+                // Continuous handlers are paced at 60Hz; keep presenting
+                // frames at the uncapped render rate while a visible window
+                // has active handlers.
+                let keep = !self.offscreen && !self.host.borrow().continuous.is_empty();
+                if keep {
+                    self.host.borrow_mut().need_render = true;
+                }
+            }
             Err(e) => self.handle_err(e),
         }
         match crate::classes::layer_core::poll_transitions(&mut self.vm, now) {

@@ -121,6 +121,7 @@ struct EmoteGpuState {
     host_key: usize,
     pipelines: Option<EmoteGpuPipelines>,
     frame: Option<FrameTexture>,
+    layer_frames: HashMap<u64, (FrameTexture, u64)>,
     masks: HashMap<usize, GpuImage>,
     icons: HashMap<(u64, usize, usize), (GpuImage, u64)>,
     blank: Option<GpuImage>,
@@ -134,6 +135,7 @@ impl Default for EmoteGpuState {
             host_key: 0,
             pipelines: None,
             frame: None,
+            layer_frames: HashMap::new(),
             masks: HashMap::new(),
             icons: HashMap::new(),
             blank: None,
@@ -158,6 +160,7 @@ impl EmoteGpuState {
         self.host_key = key;
         self.pipelines = Some(create_pipelines(host.device()));
         self.frame = None;
+        self.layer_frames.clear();
         self.masks.clear();
         self.icons.clear();
         self.blank = Some(create_image(
@@ -176,6 +179,8 @@ impl EmoteGpuState {
         const MAX_ICONS: usize = 768;
         const MAX_AGE: u64 = 600;
         let now = self.frame_no;
+        self.layer_frames
+            .retain(|_, (_, used)| now.saturating_sub(*used) < MAX_AGE);
         self.icons
             .retain(|_, (_, used)| now.saturating_sub(*used) < MAX_AGE);
         if self.icons.len() > MAX_ICONS {
@@ -650,9 +655,10 @@ fn execute_ops(
     verts: &[[f32; 4]],
     indices: &[u32],
     clear_output: bool,
+    target: Option<&FrameTexture>,
     canvas: &mut [u8],
 ) -> bool {
-    let Some(frame) = st.frame.clone() else {
+    let Some(frame) = target.cloned().or_else(|| st.frame.clone()) else {
         return false;
     };
     let mut rb = st.readback.take();
@@ -868,7 +874,11 @@ fn execute_ops(
             });
         }
         queue.submit(Some(encoder.finish()));
-        readback_into(device, queue, &frame, &mut rb, canvas)
+        if target.is_some() {
+            true
+        } else {
+            readback_into(device, queue, &frame, &mut rb, canvas)
+        }
     };
     st.readback = rb;
     ok
@@ -947,7 +957,93 @@ pub(crate) fn render_emote_to_canvas(
             let mut pool = EmoteMaskPool::default();
             engine.draw(&mut ehost, TARGET_MAIN, limit, &mut pool);
         }
-        execute_ops(&host, st, &ops, &verts, &indices, clear, canvas)
+        execute_ops(&host, st, &ops, &verts, &indices, clear, None, canvas)
+    }
+}
+
+/// Render the engine pose directly into a per-layer GPU texture and publish
+/// it to the layer compositor. Avoids GPU readback + CPU copy + re-upload.
+pub(crate) fn render_emote_to_layer_frame(
+    engine: &mut EmoteEngine,
+    limit: EmoteLimit,
+    width: u32,
+    height: u32,
+    clear: bool,
+    layer: tjs2::ObjId,
+    version: u64,
+) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (engine, limit, width, height, clear, layer, version);
+        return false;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if width == 0 || height == 0 || !krkr_core::render::wgpu_ctx::gpu_requested() {
+            return false;
+        }
+        let Some(host) = krkr_core::render::wgpu_ctx::ensure() else {
+            return false;
+        };
+        let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+        let st = &mut *guard;
+        if !st.ensure(&host) {
+            return false;
+        }
+        st.frame_no = st.frame_no.wrapping_add(1);
+        if st.frame_no % 120 == 0 {
+            st.prune();
+        }
+        let key = (layer.index() as u64) | ((layer.generation() as u64) << 32);
+        let frame = match st.layer_frames.get(&key) {
+            Some((f, _)) if f.width == width && f.height == height => {
+                let f = f.clone();
+                if let Some((_, used)) = st.layer_frames.get_mut(&key) {
+                    *used = st.frame_no;
+                }
+                f
+            }
+            _ => {
+                let f = host.create_frame_texture(width, height);
+                st.layer_frames.insert(key, (f.clone(), st.frame_no));
+                f
+            }
+        };
+        let mut verts: Vec<[f32; 4]> = Vec::new();
+        let mut indices: Vec<u32> = Vec::new();
+        let mut ops: Vec<Op> = Vec::new();
+        {
+            let mut ehost = GpuEmoteHost {
+                host: &host,
+                st,
+                ops: &mut ops,
+                verts: &mut verts,
+                indices: &mut indices,
+                width,
+                height,
+                icon_views: Vec::new(),
+                cur_target: TargetKey::Out,
+                mask_slot: None,
+                blend_mode: 0,
+                uniform_color: None,
+            };
+            let mut pool = EmoteMaskPool::default();
+            engine.draw(&mut ehost, TARGET_MAIN, limit, &mut pool);
+        }
+        let ok = execute_ops(
+            &host,
+            st,
+            &ops,
+            &verts,
+            &indices,
+            clear,
+            Some(&frame),
+            &mut [],
+        );
+        if ok {
+            krkr_core::render::wgpu_layers::publish_layer_frame(layer, frame, version);
+        }
+        ok
     }
 }
 

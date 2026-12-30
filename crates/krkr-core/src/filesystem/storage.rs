@@ -5,9 +5,11 @@
 //! (directory prefixes and `archive.xp3>` archives), existence checks, text
 //! decoding (UTF-8 / UTF-16 / Shift-JIS) and the path helper functions.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use tjs2::Value;
@@ -53,6 +55,7 @@ pub enum Location {
     Psb { file: String, key: String },
 }
 
+#[derive(Clone)]
 pub struct Found {
     pub location: Location,
     pub placed: String,
@@ -82,6 +85,12 @@ pub struct StorageManager {
     /// Bounded cache of storage names that failed `resolve`; avoids rescanning
     /// every auto path / archive on repeated optional-image probes.
     resolve_misses: RefCell<HashSet<String>>,
+    /// Cached successful archive resolves (archives are immutable once
+    /// mounted, so these entries never go stale; cleared on mount changes).
+    resolve_hits: RefCell<HashMap<String, Found>>,
+    /// Cache of directory auto-path prefixes to the mounts that contain them,
+    /// avoiding a scan of every archive mount for impossible prefixes.
+    dir_mount_cache: RefCell<HashMap<String, Rc<Vec<usize>>>>,
     /// Parsed PSB files addressed by the `psb://` storage media.
     psb_cache: RefCell<HashMap<String, std::rc::Rc<crate::filesystem::psbfile::PsbFileData>>>,
     /// Archive format handlers registered by plugins (ZIP/TAR/...).
@@ -98,6 +107,32 @@ pub struct StorageManager {
 
 fn to_slash(s: &str) -> String {
     s.replace('\\', "/")
+}
+
+/// Strip `prefix` from the start of `s` ignoring case, returning the
+/// remainder. Compares char by char so storage lookups do not have to allocate
+/// lowercase copies of the base directory and candidate name.
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() {
+        return Some(s);
+    }
+    let mut iter = s.char_indices();
+    let mut end = 0usize;
+    for pc in prefix.chars() {
+        let (idx, sc) = iter.next()?;
+        if sc != pc {
+            let eq = if sc.is_ascii() && pc.is_ascii() {
+                sc.eq_ignore_ascii_case(&pc)
+            } else {
+                sc.to_lowercase().eq(pc.to_lowercase())
+            };
+            if !eq {
+                return None;
+            }
+        }
+        end = idx + sc.len_utf8();
+    }
+    Some(&s[end..])
 }
 
 /// Pick the bootable archive of a game directory: `data.xp3` when present,
@@ -179,6 +214,8 @@ impl StorageManager {
             xp3_filter: RefCell::new(None),
             local_dir_cache: RefCell::new(HashMap::new()),
             resolve_misses: RefCell::new(HashSet::new()),
+            resolve_hits: RefCell::new(HashMap::new()),
+            dir_mount_cache: RefCell::new(HashMap::new()),
             psb_cache: RefCell::new(HashMap::new()),
             archive_formats: Vec::new(),
             image_decoders: Vec::new(),
@@ -342,6 +379,8 @@ impl StorageManager {
         };
         let idx = self.mounts.len();
         self.resolve_misses.get_mut().clear();
+        self.resolve_hits.get_mut().clear();
+        self.dir_mount_cache.get_mut().clear();
         self.mounts.push(ArchiveMount {
             archive_path: name.to_string(),
             prefix: prefix.to_string(),
@@ -362,6 +401,30 @@ impl StorageManager {
             }
         }
         None
+    }
+
+    /// Mounts that may contain entries under `prefix` (a directory prefix
+    /// ending with '/'), preserving mount order. Custom archives are always
+    /// included since they have no directory-prefix index.
+    fn prefix_archive_mounts(&self, prefix: &str) -> Rc<Vec<usize>> {
+        if let Some(v) = self.dir_mount_cache.borrow().get(prefix) {
+            return v.clone();
+        }
+        let mut mounts = Vec::new();
+        for (i, m) in self.mounts.iter().enumerate() {
+            let hit = match &m.archive {
+                MountedArchive::Xp3(a) => a.has_dir_prefix(prefix),
+                MountedArchive::Custom(_) => true,
+            };
+            if hit {
+                mounts.push(i);
+            }
+        }
+        let rc = Rc::new(mounts);
+        self.dir_mount_cache
+            .borrow_mut()
+            .insert(prefix.to_string(), rc.clone());
+        rc
     }
 
     fn local_dir_exists(&self, prefix: &str) -> bool {
@@ -390,6 +453,8 @@ impl StorageManager {
     pub fn clear_caches(&mut self) {
         self.local_dir_cache.get_mut().clear();
         self.resolve_misses.get_mut().clear();
+        self.resolve_hits.get_mut().clear();
+        self.dir_mount_cache.get_mut().clear();
         self.psb_cache.get_mut().clear();
     }
 
@@ -400,38 +465,53 @@ impl StorageManager {
 
     /// Strip `base_dir` prefix or normalise relative paths.
     fn strip_base<'a>(&self, name: &'a str) -> String {
-        let mut s = to_slash(name);
+        self.strip_base_cow(name).into_owned()
+    }
+
+    /// Allocation-light variant of `strip_base`: borrows the input when no
+    /// rewriting is needed.
+    fn strip_base_cow<'a>(&self, name: &'a str) -> Cow<'a, str> {
+        let mut s: Cow<'a, str> = if name.contains('\\') {
+            Cow::Owned(name.replace('\\', "/"))
+        } else {
+            Cow::Borrowed(name)
+        };
         // Games (KAG3/KAGEX) prepend `System.exePath` to `System.dataPath`
         // when the latter has no `:` (no drive letter, e.g. Android/Linux
         // absolute paths), producing `<base>//<base>savedata/file`. Strip the
         // base prefix repeatedly (with or without leading slash) and collapse
         // duplicate separators.
-        let base_with = self.base_dir_str.to_lowercase();
-        let base_no_lead = base_with.trim_start_matches('/').to_string();
+        let base_with = self.base_dir_str.as_str();
+        let base_no_lead = base_with.trim_start_matches('/');
         loop {
             let before = s.len();
-            let lower = s.to_lowercase();
-            if lower.starts_with(&base_with) {
-                s = s[base_with.len()..].to_string();
+            if let Some(rest) = strip_prefix_ci(&s, base_with) {
+                s = Cow::Owned(rest.to_string());
                 continue;
             }
-            while let Some(rest) = s.strip_prefix("./") {
-                s = rest.to_string();
+            let bytes = s.as_bytes();
+            let mut start = 0usize;
+            while bytes[start..].starts_with(b"./") {
+                start += 2;
             }
-            while s.starts_with('/') {
-                s = s[1..].to_string();
+            while bytes.get(start) == Some(&b'/') {
+                start += 1;
             }
-            let lower = s.to_lowercase();
-            if lower.starts_with(&base_no_lead) {
-                let rest = &lower[base_no_lead.len()..];
+            if start > 0 {
+                s = Cow::Owned(s[start..].to_string());
+            }
+            if let Some(rest) = strip_prefix_ci(&s, base_no_lead) {
                 if rest.is_empty() || rest.starts_with('/') {
-                    s = s[base_no_lead.len()..].to_string();
+                    s = Cow::Owned(rest.to_string());
                     continue;
                 }
             }
             if s.len() == before {
                 break;
             }
+        }
+        if !s.as_bytes().windows(2).any(|w| w == b"//") {
+            return s;
         }
         let mut out = String::with_capacity(s.len());
         let mut prev_slash = false;
@@ -446,7 +526,7 @@ impl StorageManager {
             }
             out.push(c);
         }
-        out
+        Cow::Owned(out)
     }
 
     fn local_candidate(&self, rel: &str) -> Option<PathBuf> {
@@ -464,11 +544,14 @@ impl StorageManager {
     /// Look for `rel` in an archive mount (trying mount prefix).
     fn archive_candidate(&self, mount_idx: usize, rel: &str) -> Option<(usize, String)> {
         let m = self.mounts.get(mount_idx)?;
-        let name = if m.prefix.is_empty() {
-            rel.to_string()
-        } else {
-            format!("{}{}", m.prefix, rel)
-        };
+        if m.prefix.is_empty() {
+            return if m.archive.exists(rel) {
+                Some((mount_idx, rel.to_string()))
+            } else {
+                None
+            };
+        }
+        let name = format!("{}{}", m.prefix, rel);
         if m.archive.exists(&name) {
             Some((mount_idx, name))
         } else if m.archive.exists(rel) {
@@ -536,6 +619,21 @@ impl StorageManager {
     }
 
     pub fn resolve(&self, name: &str) -> Option<Found> {
+        if let Some(hit) = self.resolve_hits.borrow().get(name) {
+            return Some(hit.clone());
+        }
+        let found = self.resolve_uncached(name)?;
+        if matches!(found.location, Location::Archive { .. }) {
+            let mut hits = self.resolve_hits.borrow_mut();
+            if hits.len() >= 16384 {
+                hits.clear();
+            }
+            hits.insert(name.to_string(), found.clone());
+        }
+        Some(found)
+    }
+
+    fn resolve_uncached(&self, name: &str) -> Option<Found> {
         if self.resolve_misses.borrow().contains(name) {
             return None;
         }
@@ -552,13 +650,17 @@ impl StorageManager {
             }
             return None;
         }
-        let name_slash = to_slash(name);
+        let name_slash: Cow<str> = if name.contains('\\') {
+            Cow::Owned(name.replace('\\', "/"))
+        } else {
+            Cow::Borrowed(name)
+        };
         // External absolute path (outside the game dir).
         if name_slash.len() >= 2 && name_slash.as_bytes()[1] == b':' {
-            let p = PathBuf::from(&name_slash);
+            let p = PathBuf::from(name_slash.as_ref());
             if p.is_file() {
                 return Some(Found {
-                    placed: name_slash.clone(),
+                    placed: name_slash.to_string(),
                     location: Location::Local(p),
                 });
             }
@@ -599,13 +701,18 @@ impl StorageManager {
                 }
             }
         }
-        let rel = self.strip_base(name);
+        let rel = self.strip_base_cow(&name_slash);
         // Later-added auto paths have higher priority.
         for ap in self.auto_paths.iter().rev() {
             match ap {
                 AutoEntry::Dir(prefix) => {
+                    let local = self.local_dir_exists(prefix);
+                    let mounts = self.prefix_archive_mounts(prefix);
+                    if !local && mounts.is_empty() {
+                        continue;
+                    }
                     let cand = format!("{}{}", prefix, rel);
-                    if self.local_dir_exists(prefix) {
+                    if local {
                         if let Some(p) = self.local_candidate(&cand) {
                             return Some(Found {
                                 placed: cand,
@@ -613,15 +720,17 @@ impl StorageManager {
                             });
                         }
                     }
-                    if let Some((mount, entry_name)) = self.find_in_any_mount(&cand) {
-                        let placed = format!("{}>{}", self.mounts[mount].archive_path, cand);
-                        return Some(Found {
-                            location: Location::Archive {
-                                mount,
-                                name: entry_name,
-                            },
-                            placed,
-                        });
+                    for &mount in mounts.iter() {
+                        if let Some(entry_name) = self.find_in_mount(mount, &cand) {
+                            let placed = format!("{}>{}", self.mounts[mount].archive_path, cand);
+                            return Some(Found {
+                                location: Location::Archive {
+                                    mount,
+                                    name: entry_name,
+                                },
+                                placed,
+                            });
+                        }
                     }
                 }
                 AutoEntry::Archive(mount) => {
@@ -637,12 +746,15 @@ impl StorageManager {
                     }
                 }
                 AutoEntry::ArchivePrefix { mount, prefix } => {
-                    let basename = rel.rsplit('/').next().unwrap_or(&rel);
+                    if !self.prefix_archive_mounts(prefix).contains(mount) {
+                        continue;
+                    }
+                    let basename = rel.rsplit('/').next().unwrap_or(rel.as_ref());
                     let cand = format!("{}{}", prefix, rel);
                     let mut hit = self
                         .find_in_mount(*mount, &cand)
                         .map(|entry_name| (entry_name, cand));
-                    if hit.is_none() && basename != rel {
+                    if hit.is_none() && basename != rel.as_ref() {
                         let cand = format!("{}{}", prefix, basename);
                         if let Some(entry_name) = self.find_in_mount(*mount, &cand) {
                             hit = Some((entry_name, cand));
@@ -664,7 +776,7 @@ impl StorageManager {
         if self.local_dir_exists("") {
             if let Some(p) = self.local_candidate(&rel) {
                 return Some(Found {
-                    placed: rel,
+                    placed: rel.to_string(),
                     location: Location::Local(p),
                 });
             }
@@ -801,6 +913,7 @@ impl StorageManager {
 
     pub fn delete_local(&self, name: &str) -> bool {
         self.resolve_misses.borrow_mut().clear();
+        self.resolve_hits.borrow_mut().clear();
         match self.local_accessible_path(name) {
             Some(p) => self.vfs.remove_file(&p).is_ok(),
             None => false,
@@ -809,6 +922,7 @@ impl StorageManager {
 
     pub fn copy_local(&self, from: &str, to: &str) -> bool {
         self.resolve_misses.borrow_mut().clear();
+        self.resolve_hits.borrow_mut().clear();
         let Some(src) = self.local_accessible_path(from) else {
             return false;
         };
@@ -822,6 +936,7 @@ impl StorageManager {
 
     pub fn move_local(&self, from: &str, to: &str) -> bool {
         self.resolve_misses.borrow_mut().clear();
+        self.resolve_hits.borrow_mut().clear();
         let Some(src) = self.local_accessible_path(from) else {
             return false;
         };
@@ -853,6 +968,7 @@ impl StorageManager {
                 .map_err(|e| format!("cannot create directory {}: {}", parent.display(), e))?;
         }
         self.resolve_misses.borrow_mut().clear();
+        self.resolve_hits.borrow_mut().clear();
         self.vfs
             .write(&p, data)
             .map_err(|e| format!("cannot write {}: {}", p.display(), e))
@@ -925,6 +1041,7 @@ impl StorageManager {
 
     pub fn add_auto_path(&mut self, path: &str) {
         self.resolve_misses.get_mut().clear();
+        self.resolve_hits.get_mut().clear();
         let p = to_slash(path.trim());
         if p.is_empty() {
             return;
@@ -1000,6 +1117,7 @@ impl StorageManager {
 
     pub fn remove_auto_path(&mut self, path: &str) {
         self.resolve_misses.get_mut().clear();
+        self.resolve_hits.get_mut().clear();
         let p = to_slash(path.trim());
         let rel = self.strip_base(&p);
         let single_spec = p.strip_suffix('>').unwrap_or(&p).to_string();

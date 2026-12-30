@@ -386,7 +386,7 @@ fn poll_timers(vm: &mut Vm, now_ms: i64) -> Result<(), TjsThrow> {
     let curtick = now_ms << FRAC_BITS;
     let mut fires: Vec<(ObjId, u32)> = Vec::new();
     let mut dead: Vec<ObjId> = Vec::new();
-    for id in ids {
+    for &id in &ids {
         if vm.arena.get(id).is_none() {
             dead.push(id);
             continue;

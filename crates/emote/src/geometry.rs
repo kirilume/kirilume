@@ -1,4 +1,3 @@
-//! Shared E-mote geometry core (engine/common/emote).
 //! Ported from `engine/common/emote/emote_geometry.h`.
 //!
 //! Render-method chain evaluation, Bezier patch sampling, mesh generation and
@@ -19,7 +18,7 @@ pub struct EmoteVertex {
 
 /// One level of the render-method chain (a node's render state as seen by its
 /// surfaces and children).
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct EmoteRenderMethod {
     /// 0: no draw, 1: icon participates in mesh deformation + matrix transform,
     /// 2: icon only matrix transform, 3: layout/motion deformation (no mesh or
@@ -56,7 +55,6 @@ pub struct EmoteRenderMethod {
     pub currOy: f32,
     pub currInheritMask: u32,
     pub transformOrder: [i32; 4],
-    pub label: String,
 }
 
 impl Default for EmoteRenderMethod {
@@ -84,51 +82,82 @@ impl Default for EmoteRenderMethod {
             currOy: 0.0,
             currInheritMask: 0x20007FC,
             transformOrder: [0, 1, 2, 3],
-            label: String::new(),
         }
     }
+}
+
+#[inline]
+fn bezier_basis4(t: f64) -> [f64; 4] {
+    let mt = 1.0 - t;
+    let t2 = t * t;
+    let mt2 = mt * mt;
+    [mt2 * mt, 3.0 * t * mt2, 3.0 * t2 * mt, t2 * t]
+}
+
+#[inline]
+fn bezier_basis4_f32(t: f32) -> [f32; 4] {
+    let mt = 1.0 - t;
+    let t2 = t * t;
+    let mt2 = mt * mt;
+    [mt2 * mt, 3.0 * t * mt2, 3.0 * t2 * mt, t2 * t]
+}
+
+/// Collapse the 4x4 control points into four row coefficients with the v basis, then dot with the u basis.
+#[inline]
+fn bezier_rows(cp: &[f32; 32], bv: &[f64; 4]) -> ([f64; 4], [f64; 4]) {
+    let mut qx = [0.0f64; 4];
+    let mut qy = [0.0f64; 4];
+    for r in 0..4 {
+        let base = r * 8;
+        let b0 = bv[0];
+        let b1 = bv[1];
+        let b2 = bv[2];
+        let b3 = bv[3];
+        qx[r] = cp[base] as f64 * b0
+            + cp[base + 2] as f64 * b1
+            + cp[base + 4] as f64 * b2
+            + cp[base + 6] as f64 * b3;
+        qy[r] = cp[base + 1] as f64 * b0
+            + cp[base + 3] as f64 * b1
+            + cp[base + 5] as f64 * b2
+            + cp[base + 7] as f64 * b3;
+    }
+    (qx, qy)
+}
+
+#[inline]
+fn dot4(b: &[f64; 4], q: &[f64; 4]) -> f64 {
+    b[0] * q[0] + b[1] * q[1] + b[2] * q[2] + b[3] * q[3]
 }
 
 /// Evaluate a single bicubic Bezier patch at (u, v).
 /// `controlPts[32]` = 16 control points x 2 floats (x, y) stored row-major.
 pub fn emote_eval_bezier_surface(control_pts: &[f32; 32], u: f32, v: f32) -> (f32, f32) {
-    let b0 = |t: f32| (1.0 - t) * (1.0 - t) * (1.0 - t);
-    let b1 = |t: f32| 3.0 * t * (1.0 - t) * (1.0 - t);
-    let b2 = |t: f32| 3.0 * t * t * (1.0 - t);
-    let b3 = |t: f32| t * t * t;
-    let bu = [b0(u), b1(u), b2(u), b3(u)];
-    let bv = [b0(v), b1(v), b2(v), b3(v)];
+    let bu = bezier_basis4_f32(u);
+    let bv = bezier_basis4_f32(v);
     let mut rx = 0.0f32;
     let mut ry = 0.0f32;
-    for row in 0..4 {
-        for col in 0..4 {
-            let idx = (row * 4 + col) * 2;
-            let basis = bu[row] * bv[col];
-            rx += control_pts[idx] * basis;
-            ry += control_pts[idx + 1] * basis;
-        }
+    for r in 0..4 {
+        let base = r * 8;
+        let qx = control_pts[base] * bv[0]
+            + control_pts[base + 2] * bv[1]
+            + control_pts[base + 4] * bv[2]
+            + control_pts[base + 6] * bv[3];
+        let qy = control_pts[base + 1] * bv[0]
+            + control_pts[base + 3] * bv[1]
+            + control_pts[base + 5] * bv[2]
+            + control_pts[base + 7] * bv[3];
+        rx += bu[r] * qx;
+        ry += bu[r] * qy;
     }
     (rx, ry)
 }
 
 pub fn emote_eval_bezier_surface_d(control_pts: &[f32; 32], u: f64, v: f64) -> (f64, f64) {
-    let b0 = |t: f64| (1.0 - t) * (1.0 - t) * (1.0 - t);
-    let b1 = |t: f64| 3.0 * t * (1.0 - t) * (1.0 - t);
-    let b2 = |t: f64| 3.0 * t * t * (1.0 - t);
-    let b3 = |t: f64| t * t * t;
-    let bu = [b0(u), b1(u), b2(u), b3(u)];
-    let bv = [b0(v), b1(v), b2(v), b3(v)];
-    let mut rx = 0.0f64;
-    let mut ry = 0.0f64;
-    for row in 0..4 {
-        for col in 0..4 {
-            let idx = (row * 4 + col) * 2;
-            let basis = bu[row] * bv[col];
-            rx += control_pts[idx] as f64 * basis;
-            ry += control_pts[idx + 1] as f64 * basis;
-        }
-    }
-    (rx, ry)
+    let bu = bezier_basis4(u);
+    let bv = bezier_basis4(v);
+    let (qx, qy) = bezier_rows(control_pts, &bv);
+    (dot4(&bu, &qx), dot4(&bu, &qy))
 }
 
 /// Window-spec subtree warp: samples outside the authored region continue
@@ -137,20 +166,46 @@ pub fn emote_eval_bezier_surface_ext(control_pts: &[f32; 32], u: f64, v: f64) ->
     const KEPS: f64 = 1e-3;
     let cu = u.clamp(0.0, 1.0);
     let cv = v.clamp(0.0, 1.0);
-    let (mut px, mut py) = emote_eval_bezier_surface_d(control_pts, cu, cv);
+    let buc = bezier_basis4(cu);
+    let bvc = bezier_basis4(cv);
+    let (qx, qy) = bezier_rows(control_pts, &bvc);
+    let (mut px, mut py) = (dot4(&buc, &qx), dot4(&buc, &qy));
     let du = u - cu;
     if du != 0.0 {
         let at = if cu < 1.0 { cu } else { cu - KEPS };
-        let (ax, ay) = emote_eval_bezier_surface_d(control_pts, at, cv);
-        let (bx, by) = emote_eval_bezier_surface_d(control_pts, (at + KEPS).min(1.0), cv);
+        let ba = bezier_basis4(at);
+        let bb = bezier_basis4((at + KEPS).min(1.0));
+        let ax = dot4(&ba, &qx);
+        let bx = dot4(&bb, &qx);
+        let ay = dot4(&ba, &qy);
+        let by = dot4(&bb, &qy);
         px += du * (bx - ax) / KEPS;
         py += du * (by - ay) / KEPS;
     }
     let dv = v - cv;
     if dv != 0.0 {
+        // Share the u=cu basis combination along the column direction.
+        let mut rx = [0.0f64; 4];
+        let mut ry = [0.0f64; 4];
+        for c in 0..4 {
+            let mut x = 0.0f64;
+            let mut y = 0.0f64;
+            for r in 0..4 {
+                let b = buc[r];
+                let base = r * 8 + c * 2;
+                x += control_pts[base] as f64 * b;
+                y += control_pts[base + 1] as f64 * b;
+            }
+            rx[c] = x;
+            ry[c] = y;
+        }
         let at = if cv < 1.0 { cv } else { cv - KEPS };
-        let (ax, ay) = emote_eval_bezier_surface_d(control_pts, cu, at);
-        let (bx, by) = emote_eval_bezier_surface_d(control_pts, cu, (at + KEPS).min(1.0));
+        let ba = bezier_basis4(at);
+        let bb = bezier_basis4((at + KEPS).min(1.0));
+        let ax = dot4(&ba, &rx);
+        let bx = dot4(&bb, &rx);
+        let ay = dot4(&ba, &ry);
+        let by = dot4(&bb, &ry);
         px += dv * (bx - ax) / KEPS;
         py += dv * (by - ay) / KEPS;
     }
@@ -262,19 +317,37 @@ impl Default for SurfaceTransform {
     }
 }
 
-/// Walk every chain from the innermost surface to the player root. Bezier
-/// patches consume parent-local pixel coordinates, normalized to UV with the
-/// axis swap.
-#[derive(Clone, Debug)]
-pub struct EmoteSurfaceEvaluator<'a> {
-    renderMethod: &'a [EmoteRenderMethod],
+/// Reusable buffers for [`EmoteSurfaceEvaluator`] so building meshes for many
+/// nodes does not allocate per node.
+#[derive(Default)]
+pub struct EmoteSurfaceScratch {
     points: Vec<EmoteSurfaceContribution>,
     transforms: Vec<SurfaceTransform>,
     models: Vec<Matrix4>,
+    stages: Vec<Stage>,
+}
+
+thread_local! {
+    static EVAL_SCRATCH: std::cell::RefCell<EmoteSurfaceScratch> =
+        std::cell::RefCell::new(EmoteSurfaceScratch::default());
+}
+
+fn with_eval_scratch<R>(f: impl FnOnce(&mut EmoteSurfaceScratch) -> R) -> R {
+    EVAL_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        f(&mut scratch)
+    })
+}
+
+/// Walk every chain from the innermost surface to the player root. Bezier
+/// patches consume parent-local pixel coordinates, normalized to UV with the
+/// axis swap.
+pub struct EmoteSurfaceEvaluator<'a> {
+    renderMethod: &'a [EmoteRenderMethod],
+    scratch: &'a mut EmoteSurfaceScratch,
     uniformMasks: bool,
     // Prepared per-mesh chain for the uniform-inherit case: consecutive affine
     // levels are folded into one 2D affine, with warps kept as separate stages.
-    stages: Vec<Stage>,
     leafIdentityPatch: bool,
 }
 
@@ -312,8 +385,8 @@ impl<'a> EmoteSurfaceEvaluator<'a> {
             b: m.m[1],
             c: m.m[4],
             d: m.m[5],
-            e: self.transforms[index].position.x,
-            f: self.transforms[index].position.y,
+            e: self.scratch.transforms[index].position.x,
+            f: self.scratch.transforms[index].position.y,
         }
     }
     fn warp_is_identity(&self, index: usize) -> bool {
@@ -330,7 +403,7 @@ impl<'a> EmoteSurfaceEvaluator<'a> {
         s.width != 0.0 && s.height != 0.0
     }
     fn build_stages(&mut self) {
-        self.stages.clear();
+        self.scratch.stages.clear();
         if self.renderMethod.is_empty() {
             return;
         }
@@ -344,13 +417,13 @@ impl<'a> EmoteSurfaceEvaluator<'a> {
             let is_warp = s.r#type == 1 && !self.warp_is_identity(i);
             if is_warp {
                 if !Self::is_identity_affine(&acc) {
-                    self.stages.push(Stage {
+                    self.scratch.stages.push(Stage {
                         warp: false,
                         index: -1,
                         affine: acc,
                     });
                 }
-                self.stages.push(Stage {
+                self.scratch.stages.push(Stage {
                     warp: true,
                     index: i as i32,
                     affine: Affine2D::default(),
@@ -362,7 +435,7 @@ impl<'a> EmoteSurfaceEvaluator<'a> {
             }
         }
         if !Self::is_identity_affine(&acc) {
-            self.stages.push(Stage {
+            self.scratch.stages.push(Stage {
                 warp: false,
                 index: -1,
                 affine: acc,
@@ -379,23 +452,29 @@ impl<'a> EmoteSurfaceEvaluator<'a> {
                 .attachMat
                 .mul_mat4(&emote_build_motion_linear(surface, mask));
         }
-        let cached = self.transforms[index].linear[slot];
+        let cached = self.scratch.transforms[index].linear[slot];
         if cached >= 0 {
-            return self.models[cached as usize];
+            return self.scratch.models[cached as usize];
         }
-        let id = self.models.len() as i32;
-        self.transforms[index].linear[slot] = id;
+        let id = self.scratch.models.len() as i32;
+        self.scratch.transforms[index].linear[slot] = id;
         let surface = &self.renderMethod[index];
         let linear = emote_build_motion_linear(surface, mask);
         let m = surface.attachMat.mul_mat4(&linear);
-        self.models.push(m);
+        self.scratch.models.push(m);
         m
     }
 
     /// Builds the evaluator for one chain. The chain is immutable while
     /// building one mesh; matrices and placements are cached.
-    pub fn new(methods: &'a [EmoteRenderMethod]) -> Self {
-        let mut transforms = vec![SurfaceTransform::default(); methods.len()];
+    pub fn new(methods: &'a [EmoteRenderMethod], scratch: &'a mut EmoteSurfaceScratch) -> Self {
+        scratch.transforms.clear();
+        scratch.transforms.resize(methods.len(), SurfaceTransform::default());
+        scratch.models.clear();
+        scratch.models.reserve(methods.len() * 2);
+        scratch.stages.clear();
+        scratch.points.clear();
+        scratch.points.reserve(methods.len() + 1);
         let mut uniform_masks = true;
         for i in 0..methods.len() {
             let surface = &methods[i];
@@ -405,7 +484,7 @@ impl<'a> EmoteSurfaceEvaluator<'a> {
                 0.0,
                 1.0,
             ));
-            transforms[i].position = Vector4::new(position.x, position.y, position.z, 0.0);
+            scratch.transforms[i].position = Vector4::new(position.x, position.y, position.z, 0.0);
             if (surface.currInheritMask & K_EMOTE_LINEAR_INHERIT_MASK)
                 != K_EMOTE_LINEAR_INHERIT_MASK
             {
@@ -414,11 +493,8 @@ impl<'a> EmoteSurfaceEvaluator<'a> {
         }
         let mut ev = Self {
             renderMethod: methods,
-            points: Vec::with_capacity(methods.len() + 1),
-            transforms,
-            models: Vec::with_capacity(methods.len() * 2),
+            scratch,
             uniformMasks: uniform_masks,
-            stages: Vec::new(),
             leafIdentityPatch: false,
         };
         if uniform_masks && !methods.is_empty() {
@@ -433,7 +509,7 @@ impl<'a> EmoteSurfaceEvaluator<'a> {
         if self.uniformMasks && surface_count > 0 {
             return self.evaluate_uniform(u, v);
         }
-        self.points.clear();
+        self.scratch.points.clear();
         let mut geometry_mask: u32 = K_EMOTE_LINEAR_INHERIT_MASK;
         let mut trans = Vector4::zero();
 
@@ -450,7 +526,7 @@ impl<'a> EmoteSurfaceEvaluator<'a> {
                             emote_eval_bezier_surface_d(&surface.controlPts, 0.5, 0.5);
                         let ddx = ((bx - 0.5) * surface.width as f64) as f32;
                         let ddy = ((by - 0.5) * surface.height as f64) as f32;
-                        self.points.push(EmoteSurfaceContribution {
+                        self.scratch.points.push(EmoteSurfaceContribution {
                             offset: Vector4::new(ddx, ddy, 0.0, 0.0),
                             inheritMask: geometry_mask,
                         });
@@ -513,7 +589,7 @@ impl<'a> EmoteSurfaceEvaluator<'a> {
                         // A deformation adds a displacement to the existing local
                         // point; it must not turn the ancestor placements into leaf
                         // geometry.
-                        self.points.push(EmoteSurfaceContribution {
+                        self.scratch.points.push(EmoteSurfaceContribution {
                             offset: Vector4::new(bx, by, 0.0, 0.0) - trans,
                             inheritMask: geometry_mask,
                         });
@@ -525,36 +601,37 @@ impl<'a> EmoteSurfaceEvaluator<'a> {
             trans = Vector4::zero();
             let mut previous_mask: u32 = 0;
             let mut model = Matrix4::identity();
-            for pi in 0..self.points.len() {
+            for pi in 0..self.scratch.points.len() {
                 let mask = if i == 0 || innermost {
                     K_EMOTE_LINEAR_INHERIT_MASK
                 } else {
-                    self.points[pi].inheritMask
+                    self.scratch.points[pi].inheritMask
                 };
                 if pi == 0 || mask != previous_mask {
                     model = self.get_model(i, mask);
                     previous_mask = mask;
                 }
-                let off = model.mul_vec4(&self.points[pi].offset);
-                self.points[pi].offset = off;
-                self.points[pi].inheritMask &= self.renderMethod[i].currInheritMask;
+                let off = model.mul_vec4(&self.scratch.points[pi].offset);
+                self.scratch.points[pi].offset = off;
+                self.scratch.points[pi].inheritMask &= self.renderMethod[i].currInheritMask;
                 trans += off;
             }
 
-            let position = self.transforms[i].position;
+            let position = self.scratch.transforms[i].position;
             // Coalesce fully inherited placements; the usual affine chain keeps
             // only the geometry and one placement contribution.
             let coalesce = self
+                .scratch
                 .points
                 .last()
                 .map(|p| p.inheritMask == K_EMOTE_LINEAR_INHERIT_MASK)
                 .unwrap_or(false);
             if coalesce {
-                if let Some(last) = self.points.last_mut() {
+                if let Some(last) = self.scratch.points.last_mut() {
                     last.offset += position;
                 }
             } else {
-                self.points.push(EmoteSurfaceContribution {
+                self.scratch.points.push(EmoteSurfaceContribution {
                     offset: position,
                     inheritMask: K_EMOTE_LINEAR_INHERIT_MASK,
                 });
@@ -595,7 +672,7 @@ impl<'a> EmoteSurfaceEvaluator<'a> {
             px = bx * leaf.width - leaf.originX - leaf.currOx;
             py = by * leaf.height - leaf.originY - leaf.currOy;
         }
-        for stage in self.stages.iter() {
+        for stage in self.scratch.stages.iter() {
             if !stage.warp {
                 let m = &stage.affine;
                 let nx = m.a * px + m.c * py + m.e;
@@ -640,17 +717,19 @@ impl<'a> EmoteSurfaceEvaluator<'a> {
 }
 
 pub fn emote_evaluate_surface_chain(render_method: &[EmoteRenderMethod], u: f32, v: f32) -> (f32, f32) {
-    let mut evaluator = EmoteSurfaceEvaluator::new(render_method);
-    evaluator.evaluate(u, v)
+    with_eval_scratch(|scratch| {
+        let mut evaluator = EmoteSurfaceEvaluator::new(render_method, scratch);
+        evaluator.evaluate(u, v)
+    })
 }
 
-/// Builds a subdivided mesh for a given icon node.
-pub fn emote_build_subdiv_mesh(
+fn build_subdiv_mesh_scratch(
     render_method: &[EmoteRenderMethod],
     div_x: i32,
     div_y: i32,
     out_verts: &mut Vec<EmoteVertex>,
     out_indices: &mut Vec<u16>,
+    scratch: &mut EmoteSurfaceScratch,
 ) {
     out_verts.clear();
     out_indices.clear();
@@ -658,7 +737,7 @@ pub fn emote_build_subdiv_mesh(
         return;
     }
     out_verts.reserve(((div_x + 1) * (div_y + 1)) as usize);
-    let mut evaluator = EmoteSurfaceEvaluator::new(render_method);
+    let mut evaluator = EmoteSurfaceEvaluator::new(render_method, scratch);
     for gy in 0..=div_y {
         let v = gy as f32 / div_y as f32;
         for gx in 0..=div_x {
@@ -692,17 +771,30 @@ pub fn emote_build_subdiv_mesh(
     }
 }
 
-/// Build simple rectangle mesh (two triangles).
-pub fn emote_build_rect_mesh(
+/// Builds a subdivided mesh for a given icon node.
+pub fn emote_build_subdiv_mesh(
+    render_method: &[EmoteRenderMethod],
+    div_x: i32,
+    div_y: i32,
+    out_verts: &mut Vec<EmoteVertex>,
+    out_indices: &mut Vec<u16>,
+) {
+    with_eval_scratch(|scratch| {
+        build_subdiv_mesh_scratch(render_method, div_x, div_y, out_verts, out_indices, scratch)
+    });
+}
+
+fn build_rect_mesh_scratch(
     render_method: &[EmoteRenderMethod],
     out_verts: &mut Vec<EmoteVertex>,
     out_indices: &mut Vec<u16>,
+    scratch: &mut EmoteSurfaceScratch,
 ) {
     out_verts.clear();
     out_indices.clear();
     let corner_uv: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
     out_verts.reserve(4);
-    let mut evaluator = EmoteSurfaceEvaluator::new(render_method);
+    let mut evaluator = EmoteSurfaceEvaluator::new(render_method, scratch);
     for corner in corner_uv.iter() {
         let (clip_x, clip_y) = evaluator.evaluate(corner[0], corner[1]);
         out_verts.push(EmoteVertex {
@@ -714,6 +806,17 @@ pub fn emote_build_rect_mesh(
     }
     out_indices.reserve(6);
     out_indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
+}
+
+/// Build simple rectangle mesh (two triangles).
+pub fn emote_build_rect_mesh(
+    render_method: &[EmoteRenderMethod],
+    out_verts: &mut Vec<EmoteVertex>,
+    out_indices: &mut Vec<u16>,
+) {
+    with_eval_scratch(|scratch| {
+        build_rect_mesh_scratch(render_method, out_verts, out_indices, scratch)
+    });
 }
 
 /// Shapes use the same UV -> Bezier -> node/parent -> projection path as icons.
@@ -737,23 +840,26 @@ pub fn emote_build_shape_mesh(
     const SEGMENTS: i32 = 64;
     vertices.clear();
     indices.clear();
-    let (x, y) = emote_evaluate_surface_chain(methods, 0.5, 0.5);
-    vertices.push(EmoteVertex {
-        x,
-        y,
-        u: 0.5,
-        v: 0.5,
+    with_eval_scratch(|scratch| {
+        let mut evaluator = EmoteSurfaceEvaluator::new(methods, scratch);
+        let (x, y) = evaluator.evaluate(0.5, 0.5);
+        vertices.push(EmoteVertex {
+            x,
+            y,
+            u: 0.5,
+            v: 0.5,
+        });
+        for i in 0..SEGMENTS {
+            let angle = i as f32 * 6.28318530718f32 / SEGMENTS as f32;
+            let u = 0.5 + 0.5 * angle.sin();
+            let v = 0.5 + 0.5 * angle.cos();
+            let (x, y) = evaluator.evaluate(u, v);
+            vertices.push(EmoteVertex { x, y, u: v, v: u });
+            indices.push(0);
+            indices.push((i + 1) as u16);
+            indices.push(((i + 1) % SEGMENTS + 1) as u16);
+        }
     });
-    for i in 0..SEGMENTS {
-        let angle = i as f32 * 6.28318530718f32 / SEGMENTS as f32;
-        let u = 0.5 + 0.5 * angle.sin();
-        let v = 0.5 + 0.5 * angle.cos();
-        let (x, y) = emote_evaluate_surface_chain(methods, u, v);
-        vertices.push(EmoteVertex { x, y, u: v, v: u });
-        indices.push(0);
-        indices.push((i + 1) as u16);
-        indices.push(((i + 1) % SEGMENTS + 1) as u16);
-    }
 }
 
 /// Query the actual triangles, including rotation, reflection and mesh

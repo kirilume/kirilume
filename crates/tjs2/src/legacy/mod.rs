@@ -58,12 +58,19 @@ pub struct LegacyContext {
     /// register indices are signed register numbers, data operands index
     /// `data`, and jump offsets are relative code-element deltas.
     pub code: Vec<i32>,
+    /// Real instruction word count (code is padded with zero words for
+    /// unchecked operand reads in the interpreter).
+    pub code_real_len: usize,
     pub data: Vec<Value>,
     pub sc_getter_ptrs: Vec<i32>,
     pub super_getter: Option<ObjId>,
     pub prop_setter: Option<ObjId>,
     pub prop_getter: Option<ObjId>,
     pub parent: Option<ObjId>,
+    /// True when the function body can observe the complete incoming argument
+    /// list (... forwarding, * rest params or collapse parameters), so
+    /// exec_legacy must keep a copy of args alongside the register slots.
+    pub uses_full_args: bool,
 }
 
 impl LegacyContext {
@@ -468,6 +475,91 @@ fn opt_index(v: i32, len: usize, what: &str) -> Result<Option<usize>, TjsThrow> 
 }
 
 /// Load a TJS2 bytecode module into `vm`, returning the top-level context
+/// Instruction length in int32 code words (mirrors tjsInterCodeExec).
+fn legacy_instr_len(code: &[i32], pc: usize) -> usize {
+    let op = code[pc];
+    match op {
+        0 | 14 | 119 | 121 | 126 | 127 => 1,
+        1 | 2 | 4 | 7 | 8 | 9 | 10 | 88 | 114 | 115 | 120 | 123 | 125 => 3,
+        3 | 5 | 6 | 11 | 12 | 13 | 15 | 16 | 17 | 82 | 83 | 86 | 87 | 89 | 90 | 91
+        | 92 | 93 | 94 | 95 | 96 | 97 | 98 | 118 | 122 | 124 => 2,
+        18..=81 => {
+            let rel = op - 18;
+            let group = rel / 4;
+            let variant = rel % 4;
+            if group <= 1 {
+                match variant {
+                    0 => 2,
+                    1 | 2 => 4,
+                    _ => 3,
+                }
+            } else {
+                match variant {
+                    0 => 3,
+                    1 | 2 => 5,
+                    _ => 4,
+                }
+            }
+        }
+        84 | 85 | 103 | 104 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 116
+        | 117 => 4,
+        99 | 102 => {
+            let argc = code.get(pc + 3).copied().unwrap_or(0);
+            let consumed = if argc >= 0 {
+                argc as usize + 1
+            } else if argc == -2 {
+                let fat = code.get(pc + 4).copied().unwrap_or(0).max(0) as usize;
+                fat * 2 + 2
+            } else {
+                1
+            };
+            3 + consumed
+        }
+        100 | 101 => {
+            let argc = code.get(pc + 4).copied().unwrap_or(0);
+            let consumed = if argc >= 0 {
+                argc as usize + 1
+            } else if argc == -2 {
+                let fat = code.get(pc + 5).copied().unwrap_or(0).max(0) as usize;
+                fat * 2 + 2
+            } else {
+                1
+            };
+            4 + consumed
+        }
+        _ => 1,
+    }
+}
+
+/// Whether executing the code can observe the caller's complete argument list.
+fn code_uses_full_args(code: &[i32]) -> bool {
+    let mut pc = 0usize;
+    while pc < code.len() {
+        let op = code[pc];
+        let argc_pos = match op {
+            99 | 102 => Some(pc + 3),
+            100 | 101 => Some(pc + 4),
+            _ => None,
+        };
+        if let Some(ap) = argc_pos {
+            match code.get(ap).copied() {
+                Some(-1) => return true,
+                Some(-2) => {
+                    let fat = code.get(ap + 1).copied().unwrap_or(0).max(0) as usize;
+                    for i in 0..fat {
+                        if code.get(ap + 2 + i * 2).copied() == Some(2) {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        pc += legacy_instr_len(code, pc).max(1);
+    }
+    false
+}
+
 /// object (which is callable and executes the script when invoked).
 pub fn load_bytecode(vm: &mut Vm, source_name: &str, bytes: &[u8]) -> Result<ObjId, TjsThrow> {
     if !is_tjs2_bytecode(bytes) {
@@ -542,6 +634,12 @@ pub fn load_bytecode(vm: &mut Vm, source_name: &str, bytes: &[u8]) -> Result<Obj
         let prop_setter = opt_index(d.prop_setter, ids.len(), "property setter")?.map(|i| ids[i]);
         let prop_getter = opt_index(d.prop_getter, ids.len(), "property getter")?.map(|i| ids[i]);
         let parent = opt_index(d.parent, ids.len(), "parent")?.map(|i| ids[i]);
+        let uses_full_args = d.unnamed_arg_array_base >= 0
+            || d.collapse_base >= 0
+            || code_uses_full_args(&d.code);
+        let mut code = d.code.clone();
+        let code_real_len = code.len();
+        code.resize(code_real_len + 8, 0);
         contexts.push(Rc::new(LegacyContext {
             name,
             source_name: source_rc.clone(),
@@ -552,13 +650,15 @@ pub fn load_bytecode(vm: &mut Vm, source_name: &str, bytes: &[u8]) -> Result<Obj
             arg_count: d.arg_count,
             unnamed_arg_array_base: d.unnamed_arg_array_base,
             collapse_base: d.collapse_base,
-            code: d.code.clone(),
+            code,
+            code_real_len,
             data: values,
             sc_getter_ptrs: d.sc_getter_ptrs.clone(),
             super_getter,
             prop_setter,
             prop_getter,
             parent,
+            uses_full_args,
         }));
     }
     for (i, ctx) in contexts.iter().enumerate() {
@@ -989,7 +1089,21 @@ fn get_prop_from_object(
     must_exist: bool,
 ) -> Result<Option<Value>, TjsThrow> {
     vm.ensure_valid(id)?;
-    if let Some(hit) = vm.resolve_member(id, name)? {
+    // Fast path: own scalar data member (the overwhelmingly common case for
+    // plain objects / dictionaries / instances). Scalar data never needs
+    // property-object or this-binding handling, so skip member resolution.
+    let own_slot = match vm.arena.get(id).and_then(|o| o.props.get(name)) {
+        Some(PropSlot::Data(v)) if !matches!(v, Value::Object(_)) => {
+            return Ok(Some(v.clone()));
+        }
+        Some(_) => true,
+        None => false,
+    };
+    if let Some(hit) = if own_slot {
+        vm.resolve_member(id, name)?
+    } else {
+        vm.resolve_member_no_own(id, name)?
+    } {
         if ignoreprop {
             match &hit.slot {
                 PropSlot::Data(v) => return Ok(Some(v.clone())),
@@ -1064,6 +1178,27 @@ fn get_prop_opt_ex(
     caller_this: ObjId,
     must_exist: bool,
 ) -> Result<Option<Value>, TjsThrow> {
+    // Fast path: own scalar data member on an ordinary valid object. Scalar
+    // data never needs this-binding or property-object handling, so skip the
+    // receiver classification and a second arena lookup.
+    if let Value::Object(id) = receiver {
+        let id = *id;
+        if !vm.is_legacy_proxy(id) {
+            if let Some(o) = vm.arena.get(id) {
+                if !o.invalidated {
+                    return get_prop_from_object(
+                        vm,
+                        id,
+                        name,
+                        ignoreprop,
+                        id,
+                        caller_this,
+                        must_exist,
+                    );
+                }
+            }
+        }
+    }
     let selected_this = effective_this_for_prop(vm, receiver, caller_this);
     match receiver {
         Value::String(s) => {
@@ -1158,6 +1293,36 @@ fn set_prop_core(
     ignoreprop: bool,
     caller_this: ObjId,
 ) -> Result<LegacySetResult, TjsThrow> {
+    // Fast path: overwrite an existing own scalar data member in place on an
+    // ordinary valid object. Mirrors the generic fast path below without the
+    // receiver classification, canonical resolution and repeated arena gets.
+    if !ignoreprop {
+        if let Value::Object(id) = target {
+            let id = *id;
+            if !vm.is_legacy_proxy(id)
+                && !vm.is_prop_sticky(id, name)
+                && (vm.call_missing.is_empty() || !vm.call_missing.contains(&id))
+            {
+                if let Some(o) = vm.arena.get_mut(id) {
+                    if !o.invalidated {
+                        if let Some(slot) = o.props.get_mut(name) {
+                            match slot {
+                                PropSlot::Data(v) if !matches!(v, Value::Object(_)) => {
+                                    *v = val;
+                                    return Ok(LegacySetResult::Set);
+                                }
+                                PropSlot::NativeMethod(_) | PropSlot::NativeCtor(_) => {
+                                    *slot = PropSlot::Data(val);
+                                    return Ok(LegacySetResult::Set);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let selected_this = effective_this_for_prop(vm, target, caller_this);
     match target {
         Value::String(s) => {
@@ -1390,7 +1555,6 @@ fn get_index_opt_ex(
     caller_this: ObjId,
     must_exist: bool,
 ) -> Result<Option<Value>, TjsThrow> {
-    let selected_this = effective_this_for_prop(vm, receiver, caller_this);
     match receiver {
         Value::String(_) | Value::Octet(_) => {
             let name = match idx {
@@ -1403,6 +1567,23 @@ fn get_index_opt_ex(
         Value::Null => Err(null_access()),
         Value::Object(id) => {
             let id = *id;
+            // Fast path: integer index into a valid array, single arena access.
+            if let (Value::Integer(n), false) = (idx, vm.is_legacy_proxy(id)) {
+                if let Some(o) = vm.arena.get(id) {
+                    if !o.invalidated {
+                        if let ObjectData::Native(store) = &o.data {
+                            if let Some(s) = store.find::<crate::array::ArrayState>() {
+                                let len = s.items.len();
+                                let i = if *n < 0 { len as i64 + *n } else { *n };
+                                if i < 0 || i as usize >= len {
+                                    return Ok(Some(Value::Void));
+                                }
+                                return Ok(Some(s.items[i as usize].clone()));
+                            }
+                        }
+                    }
+                }
+            }
             if vm.is_legacy_proxy(id) {
                 if let Some(v) =
                     get_index_opt_ex(vm, &Value::Object(caller_this), idx, ignoreprop, caller_this, must_exist)?
@@ -1423,6 +1604,20 @@ fn get_index_opt_ex(
                 return Ok(None);
             }
             vm.ensure_valid(id)?;
+            let is_array = vm
+                .arena
+                .get(id)
+                .map(|o| {
+                    matches!(
+                        &o.data,
+                        ObjectData::Native(store)
+                            if store.find::<crate::array::ArrayState>().is_some()
+                    )
+                })
+                .unwrap_or(false);
+            if is_array {
+                return Ok(Some(crate::array::array_get_index(vm, id, idx)?));
+            }
             if let Some(f) = vm.find_class_ops(id, |o| o.get_index) {
                 return Ok(Some(f(vm, id, idx)?));
             }
@@ -1431,11 +1626,11 @@ fn get_index_opt_ex(
                 Value::String(s) => s.to_string(),
                 Value::Void => {
                     // PropGet with membername NULL (default member probe).
-                    let _ = selected_this;
                     return Ok(None);
                 }
                 other => legacy_as_string(other)?,
             };
+            let selected_this = effective_this_for_prop(vm, receiver, caller_this);
             get_prop_from_object(vm, id, &key, ignoreprop, selected_this, caller_this, must_exist)
         }
         Value::Void | Value::Integer(_) | Value::Real(_) => {
@@ -1490,6 +1685,27 @@ fn set_index_core(
         Value::Null => Err(null_access()),
         Value::Object(id) => {
             let id = *id;
+            // Fast path: integer index into a valid array, single arena access.
+            if let (Value::Integer(n), false) = (idx, vm.is_legacy_proxy(id)) {
+                if let Some(o) = vm.arena.get_mut(id) {
+                    if !o.invalidated {
+                        if let ObjectData::Native(store) = &mut o.data {
+                            if let Some(s) = store.find_mut::<crate::array::ArrayState>() {
+                                let len = s.items.len();
+                                let i = if *n < 0 { len as i64 + *n } else { *n };
+                                if i >= 0 {
+                                    let i = i as usize;
+                                    if i >= s.items.len() {
+                                        s.items.resize(i + 1, Value::Void);
+                                    }
+                                    s.items[i] = val;
+                                    return Ok(LegacySetResult::Set);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if vm.is_legacy_proxy(id) {
                 let r = set_index_core(
                     vm,
@@ -1518,6 +1734,21 @@ fn set_index_core(
                 return Ok(LegacySetResult::Missing);
             }
             vm.ensure_valid(id)?;
+            let is_array = vm
+                .arena
+                .get(id)
+                .map(|o| {
+                    matches!(
+                        &o.data,
+                        ObjectData::Native(store)
+                            if store.find::<crate::array::ArrayState>().is_some()
+                    )
+                })
+                .unwrap_or(false);
+            if is_array {
+                crate::array::array_set_index(vm, id, idx, val)?;
+                return Ok(LegacySetResult::Set);
+            }
             if let Some(f) = vm.find_class_ops(id, |o| o.set_index) {
                 f(vm, id, idx, val)?;
                 return Ok(LegacySetResult::Set);
@@ -1682,15 +1913,23 @@ fn apply_out_writes_to_slots(
 
 fn trace_method_enabled(name: &str) -> bool {
     use std::sync::OnceLock;
-    static PAT: OnceLock<Option<Vec<String>>> = OnceLock::new();
-    match PAT.get_or_init(|| {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        std::env::var("KRKR_RS_TRACE_METHODS")
+            .map(|p| !p.is_empty())
+            .unwrap_or(false)
+    }) {
+        return false;
+    }
+    static PAT: OnceLock<Vec<String>> = OnceLock::new();
+    PAT.get_or_init(|| {
         std::env::var("KRKR_RS_TRACE_METHODS")
             .ok()
             .map(|p| p.split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect())
-    }) {
-        Some(list) => list.iter().any(|p| p == name),
-        None => false,
-    }
+            .unwrap_or_default()
+    })
+    .iter()
+    .any(|p| p == name)
 }
 
 fn call_member_explicit(
@@ -1762,8 +2001,8 @@ fn call_member_explicit(
             } else {
                 id
             };
-            if vm.is_instance_of_named(&Value::Object(id), "Array") {
-                if let Some(num) = parse_array_index_name(name) {
+            if let Some(num) = parse_array_index_name(name) {
+                if vm.is_instance_of_named(&Value::Object(id), "Array") {
                     let val = vm
                         .array_items(id)
                         .and_then(|items| {
@@ -1853,6 +2092,36 @@ fn call_function_explicit(
     }
 }
 
+/// If the object is a directly callable legacy script closure (not a class,
+/// top-level, property holder or property object), return its context and
+/// binding information for the legacy VM's direct-call fast path.
+fn fast_legacy_closure_info(
+    vm: &Vm,
+    fid: ObjId,
+) -> Option<(Rc<LegacyContext>, Option<ObjId>, Option<ObjId>)> {
+    let o = vm.arena.get(fid)?;
+    if o.invalidated {
+        return None;
+    }
+    match &o.data {
+        ObjectData::Closure(fo) => match &fo.code {
+            FunctionCode::Legacy(ctx)
+                if matches!(
+                    ctx.context_type,
+                    LegacyContextType::Function
+                        | LegacyContextType::ExprFunction
+                        | LegacyContextType::PropertyGetter
+                        | LegacyContextType::PropertySetter
+                ) =>
+            {
+                Some((ctx.clone(), fo.this_obj, fo.canonical))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn expand_array_for_call(vm: &Vm, v: &Value) -> Result<Vec<Value>, TjsThrow> {
     match v {
         Value::Object(id) => vm
@@ -1872,14 +2141,16 @@ struct LegacyRunState {
 }
 
 impl LegacyRunState {
+    #[cold]
+    fn reg_out_of_range(reg: i32) -> TjsThrow {
+        TjsThrow::error(format!("legacy VM register %{} out of range", reg))
+    }
+
     #[inline(always)]
     fn idx(&self, reg: i32) -> Result<usize, TjsThrow> {
         let i = self.base as isize + reg as isize;
         if i < 0 {
-            return Err(TjsThrow::error(format!(
-                "legacy VM register %{} out of range",
-                reg
-            )));
+            return Err(Self::reg_out_of_range(reg));
         }
         Ok(i as usize)
     }
@@ -1890,7 +2161,11 @@ impl LegacyRunState {
     #[inline(always)]
     fn get(&self, reg: i32) -> Result<Value, TjsThrow> {
         let i = self.idx(reg)?;
-        Ok(self.regs.get(i).cloned().unwrap_or(Value::Void))
+        if i < self.regs.len() {
+            Ok(self.regs[i].clone())
+        } else {
+            Ok(Value::Void)
+        }
     }
 
     #[inline(always)]
@@ -1906,6 +2181,60 @@ impl LegacyRunState {
     fn clear(&mut self, reg: i32) -> Result<(), TjsThrow> {
         self.set(reg, Value::Void)
     }
+
+    #[inline(always)]
+    fn truthy(&self, reg: i32) -> Result<bool, TjsThrow> {
+        let i = self.idx(reg)?;
+        Ok(self.regs.get(i).map(legacy_truthy).unwrap_or(false))
+    }
+
+    #[inline(always)]
+    fn loose_eq(&self, a: i32, b: i32) -> Result<bool, TjsThrow> {
+        let i = self.idx(a)?;
+        let j = self.idx(b)?;
+        match (self.regs.get(i), self.regs.get(j)) {
+            (Some(x), Some(y)) => Ok(ops::loose_eq(x, y)),
+            (Some(x), None) => Ok(ops::loose_eq(x, &Value::Void)),
+            (None, Some(y)) => Ok(ops::loose_eq(&Value::Void, y)),
+            (None, None) => Ok(ops::loose_eq(&Value::Void, &Value::Void)),
+        }
+    }
+
+    #[inline(always)]
+    fn strict_eq(&self, a: i32, b: i32) -> Result<bool, TjsThrow> {
+        let i = self.idx(a)?;
+        let j = self.idx(b)?;
+        match (self.regs.get(i), self.regs.get(j)) {
+            (Some(x), Some(y)) => Ok(ops::strict_eq(x, y)),
+            (Some(x), None) => Ok(ops::strict_eq(x, &Value::Void)),
+            (None, Some(y)) => Ok(ops::strict_eq(&Value::Void, y)),
+            (None, None) => Ok(ops::strict_eq(&Value::Void, &Value::Void)),
+        }
+    }
+
+    #[inline(always)]
+    fn cmp_lt(&self, a: i32, b: i32) -> Result<bool, TjsThrow> {
+        let i = self.idx(a)?;
+        let j = self.idx(b)?;
+        match (self.regs.get(i), self.regs.get(j)) {
+            (Some(x), Some(y)) => legacy_cmp_lt(x, y),
+            (Some(x), None) => legacy_cmp_lt(x, &Value::Void),
+            (None, Some(y)) => legacy_cmp_lt(&Value::Void, y),
+            (None, None) => legacy_cmp_lt(&Value::Void, &Value::Void),
+        }
+    }
+
+    #[inline(always)]
+    fn cmp_gt(&self, a: i32, b: i32) -> Result<bool, TjsThrow> {
+        let i = self.idx(a)?;
+        let j = self.idx(b)?;
+        match (self.regs.get(i), self.regs.get(j)) {
+            (Some(x), Some(y)) => legacy_cmp_gt(x, y),
+            (Some(x), None) => legacy_cmp_gt(x, &Value::Void),
+            (None, Some(y)) => legacy_cmp_gt(&Value::Void, y),
+            (None, None) => legacy_cmp_gt(&Value::Void, &Value::Void),
+        }
+    }
 }
 
 struct LegacyRun<'a> {
@@ -1919,7 +2248,6 @@ struct LegacyRun<'a> {
     result: Option<Value>,
     self_obj: Option<ObjId>,
     try_depth: usize,
-    last_pc: usize,
 }
 
 enum LegacyOutcome {
@@ -1941,51 +2269,108 @@ fn context_exception_object(vm: &mut Vm, err: TjsThrow) -> Value {
     crate::exception::exception_object_value(vm, err)
 }
 
+/// Fuse a compare/TT/TF flag producer with an immediately following
+/// JF/JNF conditional branch (legacy bytecode keeps the branch separate).
+#[inline(always)]
+fn legacy_cond_jump_w(next_op: i32, off: i32, next_pc: usize, flag: bool) -> usize {
+    if next_op == 15 || next_op == 16 {
+        let take = if next_op == 15 { flag } else { !flag };
+        if take {
+            (next_pc as isize + off as isize) as usize
+        } else {
+            next_pc + 2
+        }
+    } else {
+        next_pc
+    }
+}
 impl<'a> LegacyRun<'a> {
     fn caller_this(&self) -> ObjId {
         self.this_id
     }
 
-    fn data(&self, idx: i32) -> Result<Value, TjsThrow> {
-        if idx < 0 || idx as usize >= self.ctx.data.len() {
-            return Err(TjsThrow::error("legacy VM data index out of range"));
-        }
-        Ok(self.ctx.data[idx as usize].clone())
-    }
-
+    #[inline(always)]
     fn reg_bin_op(&mut self, group: u8, dst: i32, src: i32) -> Result<(), TjsThrow> {
         let di = self.regs.idx(dst)?;
         let si = self.regs.idx(src)?;
-        // Integer fast path: operate directly on register slots.
-        if let (Some(Value::Integer(a)), Some(Value::Integer(b))) =
-            (self.regs.regs.get(di), self.regs.regs.get(si))
-        {
-            let (a, b) = (*a, *b);
-            let fast = match group {
-                4 => Some(a | b),
-                5 => Some(a ^ b),
-                6 => Some(a & b),
-                7 => Some(a.wrapping_shr((b & 63) as u32)),
-                8 => Some(a.wrapping_shl((b & 63) as u32)),
-                9 => Some(((a as u64) >> ((b & 63) as u32)) as i64),
-                10 => Some(a.wrapping_add(b)),
-                11 => Some(a.wrapping_sub(b)),
-                12 => {
-                    if b == 0 {
-                        return Err(TjsThrow::error("division by zero"));
+        // Fast paths: operate directly on register slots without cloning.
+        if di < self.regs.regs.len() && si < self.regs.regs.len() {
+            match (&self.regs.regs[di], &self.regs.regs[si]) {
+                (Value::Integer(a), Value::Integer(b)) => {
+                    let (a, b) = (*a, *b);
+                    let fast = match group {
+                        4 => Some(Value::Integer(a | b)),
+                        5 => Some(Value::Integer(a ^ b)),
+                        6 => Some(Value::Integer(a & b)),
+                        7 => Some(Value::Integer(a.wrapping_shr((b & 63) as u32))),
+                        8 => Some(Value::Integer(a.wrapping_shl((b & 63) as u32))),
+                        9 => Some(Value::Integer(((a as u64) >> ((b & 63) as u32)) as i64)),
+                        10 => Some(Value::Integer(a.wrapping_add(b))),
+                        11 => Some(Value::Integer(a.wrapping_sub(b))),
+                        12 => {
+                            if b == 0 {
+                                return Err(TjsThrow::error("division by zero"));
+                            }
+                            Some(Value::Integer(a.wrapping_rem(b)))
+                        }
+                        13 => Some(Value::Real(a as f64 / b as f64)),
+                        14 => {
+                            if b == 0 {
+                                return Err(TjsThrow::error("division by zero"));
+                            }
+                            Some(Value::Integer(a.wrapping_div(b)))
+                        }
+                        15 => Some(Value::Integer(a.wrapping_mul(b))),
+                        _ => None,
+                    };
+                    if let Some(r) = fast {
+                        self.regs.regs[di] = r;
+                        return Ok(());
                     }
-                    Some(a.wrapping_rem(b))
                 }
-                15 => Some(a.wrapping_mul(b)),
-                _ => None,
-            };
-            if let Some(r) = fast {
-                if di < self.regs.regs.len() {
-                    self.regs.regs[di] = Value::Integer(r);
-                } else {
-                    self.regs.set(dst, Value::Integer(r))?;
+                (Value::Real(a), Value::Real(b)) => {
+                    let (a, b) = (*a, *b);
+                    let fast = match group {
+                        10 => Some(Value::Real(a + b)),
+                        11 => Some(Value::Real(a - b)),
+                        13 => Some(Value::Real(a / b)),
+                        15 => Some(Value::Real(a * b)),
+                        _ => None,
+                    };
+                    if let Some(r) = fast {
+                        self.regs.regs[di] = r;
+                        return Ok(());
+                    }
                 }
-                return Ok(());
+                (Value::Integer(a), Value::Real(b)) => {
+                    let (a, b) = (*a as f64, *b);
+                    let fast = match group {
+                        10 => Some(Value::Real(a + b)),
+                        11 => Some(Value::Real(a - b)),
+                        13 => Some(Value::Real(a / b)),
+                        15 => Some(Value::Real(a * b)),
+                        _ => None,
+                    };
+                    if let Some(r) = fast {
+                        self.regs.regs[di] = r;
+                        return Ok(());
+                    }
+                }
+                (Value::Real(a), Value::Integer(b)) => {
+                    let (a, b) = (*a, *b as f64);
+                    let fast = match group {
+                        10 => Some(Value::Real(a + b)),
+                        11 => Some(Value::Real(a - b)),
+                        13 => Some(Value::Real(a / b)),
+                        15 => Some(Value::Real(a * b)),
+                        _ => None,
+                    };
+                    if let Some(r) = fast {
+                        self.regs.regs[di] = r;
+                        return Ok(());
+                    }
+                }
+                _ => {}
             }
         }
         let a = self.regs.get(dst)?;
@@ -2009,6 +2394,30 @@ impl<'a> LegacyRun<'a> {
             Some(r) => Some(self.regs.get(r)?),
             None => None,
         };
+        if let Value::Object(id) = &obj {
+            let id = *id;
+            if !self.vm.is_legacy_proxy(id)
+                && !self.vm.is_prop_sticky(id, name)
+                && (self.vm.call_missing.is_empty() || !self.vm.call_missing.contains(&id))
+            {
+                if let Some(o) = self.vm.arena.get_mut(id) {
+                    if !o.invalidated {
+                        if let Some(slot) = o.props.get_mut(name) {
+                            if let PropSlot::Data(v) = slot {
+                                if !matches!(v, Value::Object(_)) {
+                                    let new = apply_op_group(group, v, rhs.as_ref())?;
+                                    *v = new.clone();
+                                    if res != 0 {
+                                        self.regs.set(res, new)?;
+                                    }
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let new = self.operate_member_value(&obj, MemberKey::Name(&name), group, rhs)?;
         if res != 0 {
             self.regs.set(res, new)?;
@@ -2121,6 +2530,44 @@ impl<'a> LegacyRun<'a> {
                 Ok(Some(new))
             }
             MemberKey::Name(name) => {
+                // Fast path: own scalar data slot on a valid, ordinary object.
+                // Compound member arithmetic (obj.x += y / obj.x++) is the
+                // hottest property path in game scripts; the generic path
+                // resolves the member twice and round-trips through PropGet /
+                // PropSet helpers.
+                if let Value::Object(id) = obj {
+                    let id = *id;
+                    let eligible = !self.vm.is_legacy_proxy(id)
+                        && !self.vm.is_prop_sticky(id, name)
+                        && (self.vm.call_missing.is_empty() || !self.vm.call_missing.contains(&id));
+                    if eligible {
+                        let mut missing = false;
+                        if let Some(o) = self.vm.arena.get_mut(id) {
+                            if !o.invalidated {
+                                if let Some(slot) = o.props.get_mut(name) {
+                                    if let PropSlot::Data(v) = slot {
+                                        if !matches!(v, Value::Object(_)) {
+                                            let new = apply_op_group(group, v, rhs.as_ref())?;
+                                            *v = new.clone();
+                                            return Ok(Some(new));
+                                        }
+                                    }
+                                } else {
+                                    missing = true;
+                                }
+                            }
+                        }
+                        // Dictionary missing property: get yields void and the
+                        // set ensures creation.
+                        if missing && self.vm.is_dictionary_object(id) {
+                            let new = apply_op_group(group, &Value::Void, rhs.as_ref())?;
+                            if let Some(o) = self.vm.arena.get_mut(id) {
+                                o.props.insert(name.to_string(), PropSlot::Data(new.clone()));
+                            }
+                            return Ok(Some(new));
+                        }
+                    }
+                }
                 let is_dict = matches!(obj, Value::Object(id) if self.vm.is_dictionary_object(*id));
                 let existing = match obj {
                     Value::Object(id) => self.vm.resolve_member(*id, name)?.is_some(),
@@ -2286,19 +2733,107 @@ impl<'a> LegacyRun<'a> {
         Err(TjsThrow::error("legacy VM invalid argument count"))
     }
 
+    /// Collect call arguments without the out-argument slot table. Used for
+    /// direct script-closure calls where no native out-argument writeback can
+    /// happen.
+    fn collect_call_args_no_slots(
+        &mut self,
+        code: &[i32],
+        argc_pos: usize,
+    ) -> Result<(Vec<Value>, usize), TjsThrow> {
+        if argc_pos >= code.len() {
+            return Err(TjsThrow::error("legacy VM truncated call instruction"));
+        }
+        let argc = code[argc_pos];
+        if argc >= 0 {
+            let n = argc as usize;
+            let mut args = self.vm.arg_pool.pop().unwrap_or_default();
+            args.clear();
+            if args.capacity() < n {
+                args.reserve(n);
+            }
+            let base_i = self.regs.base as isize;
+            let len = self.regs.regs.len();
+            for i in 0..n {
+                let reg = *code
+                    .get(argc_pos + 1 + i)
+                    .ok_or_else(|| TjsThrow::error("legacy VM truncated call args"))?;
+                let slot = base_i + reg as isize;
+                if slot >= 0 && (slot as usize) < len {
+                    args.push(self.regs.regs[slot as usize].clone());
+                } else {
+                    args.push(self.regs.get(reg)?);
+                }
+            }
+            return Ok((args, n + 1));
+        }
+        if argc == -1 {
+            let mut args = self.vm.arg_pool.pop().unwrap_or_default();
+            args.clear();
+            args.extend_from_slice(&self.args);
+            return Ok((args, 1));
+        }
+        if argc == -2 {
+            let fat = *code
+                .get(argc_pos + 1)
+                .ok_or_else(|| TjsThrow::error("legacy VM truncated fat args"))?;
+            if fat < 0 {
+                return Err(TjsThrow::error("legacy VM negative fat arg count"));
+            }
+            let fat = fat as usize;
+            let mut args = self.vm.arg_pool.pop().unwrap_or_default();
+            args.clear();
+            for i in 0..fat {
+                let e = argc_pos + 2 + i * 2;
+                let ty = *code
+                    .get(e)
+                    .ok_or_else(|| TjsThrow::error("legacy VM truncated fat arg entry"))?;
+                let operand = *code
+                    .get(e + 1)
+                    .ok_or_else(|| TjsThrow::error("legacy VM truncated fat arg entry"))?;
+                match ty {
+                    0 => args.push(self.regs.get(operand)?),
+                    1 => {
+                        let arr = self.regs.get(operand)?;
+                        for item in expand_array_for_call(self.vm, &arr)? {
+                            args.push(item);
+                        }
+                    }
+                    2 => {
+                        let base = self.ctx.unnamed_arg_array_base.max(0) as usize;
+                        if base < self.args.len() {
+                            args.extend_from_slice(&self.args[base..]);
+                        }
+                    }
+                    _ => return Err(TjsThrow::error("legacy VM unknown fat arg type")),
+                }
+            }
+            return Ok((args, fat * 2 + 2));
+        }
+        Err(TjsThrow::error("legacy VM invalid argument count"))
+    }
+
     fn run(&mut self, start_ip: usize) -> Result<LegacyOutcome, TjsThrow> {
         let ctx_local = self.ctx.clone();
         let code = &ctx_local.code;
         let mut pc = start_ip;
         loop {
-            if pc >= code.len() {
+            if pc >= ctx_local.code_real_len {
                 return Err(TjsThrow::error(format!(
                     "legacy VM code overrun in {} ({}:{})",
                     self.ctx.name, self.ctx.source_name, pc
                 )));
             }
-            self.last_pc = pc;
-            let op = code[pc];
+            let (w0, w1, w2, w3, w4) = match code.get(pc..pc + 5) {
+                Some(&[a, b, c, d, e]) => (a, b, c, d, e),
+                _ => {
+                    return Err(TjsThrow::error(format!(
+                        "legacy VM truncated instruction in {} ({}:{})",
+                        self.ctx.name, self.ctx.source_name, pc
+                    )))
+                }
+            };
+            let op = w0;
             match op {
                 0 => {
                     // NOP
@@ -2306,30 +2841,46 @@ impl<'a> LegacyRun<'a> {
                 }
                 1 => {
                     // CONST reg, data
-                    let reg = code[pc + 1];
-                    let di = code[pc + 2];
-                    let v = self.data(di)?;
-                    self.regs.set(reg, v)?;
+                    let reg = w1;
+                    let di = w2;
+                    if di < 0 || di as usize >= ctx_local.data.len() {
+                        return Err(TjsThrow::error("legacy VM data index out of range"));
+                    }
+                    let v = ctx_local.data[di as usize].clone();
+                    let slot = self.regs.base as isize + reg as isize;
+                    if slot >= 0 && (slot as usize) < self.regs.regs.len() {
+                        self.regs.regs[slot as usize] = v;
+                    } else {
+                        self.regs.set(reg, v)?;
+                    }
                     pc += 3;
                 }
                 2 => {
                     // CP
-                    let dst = code[pc + 1];
-                    let src = code[pc + 2];
-                    let v = self.regs.get(src)?;
-                    self.regs.set(dst, v)?;
+                    let dst = w1;
+                    let src = w2;
+                    let di = self.regs.base as isize + dst as isize;
+                    let si = self.regs.base as isize + src as isize;
+                    let len = self.regs.regs.len();
+                    if di >= 0 && si >= 0 && (di as usize) < len && (si as usize) < len {
+                        let v = self.regs.regs[si as usize].clone();
+                        self.regs.regs[di as usize] = v;
+                    } else {
+                        let v = self.regs.get(src)?;
+                        self.regs.set(dst, v)?;
+                    }
                     pc += 3;
                 }
                 3 => {
                     // CL
-                    let reg = code[pc + 1];
+                    let reg = w1;
                     self.regs.clear(reg)?;
                     pc += 2;
                 }
                 4 => {
                     // CCL reg, count
-                    let reg = code[pc + 1];
-                    let count = code[pc + 2];
+                    let reg = w1;
+                    let count = w2;
                     for k in 0..count.max(0) {
                         self.regs.clear(reg + k)?;
                     }
@@ -2337,61 +2888,50 @@ impl<'a> LegacyRun<'a> {
                 }
                 5 => {
                     // TT
-                    let v = self.regs.get(code[pc + 1])?;
-                    self.flag = legacy_truthy(&v);
-                    pc += 2;
+                    self.flag = self.regs.truthy(w1)?;
+                    pc = legacy_cond_jump_w(w2, w3, pc + 2, self.flag);
                 }
                 6 => {
                     // TF
-                    let v = self.regs.get(code[pc + 1])?;
-                    self.flag = !legacy_truthy(&v);
-                    pc += 2;
+                    self.flag = !self.regs.truthy(w1)?;
+                    pc = legacy_cond_jump_w(w2, w3, pc + 2, self.flag);
                 }
                 7 => {
                     // CEQ
-                    let a = self.regs.get(code[pc + 1])?;
-                    let b = self.regs.get(code[pc + 2])?;
-                    self.flag = ops::loose_eq(&a, &b);
-                    pc += 3;
+                    self.flag = self.regs.loose_eq(w1, w2)?;
+                    pc = legacy_cond_jump_w(w3, w4, pc + 3, self.flag);
                 }
                 8 => {
                     // CDEQ
-                    let a = self.regs.get(code[pc + 1])?;
-                    let b = self.regs.get(code[pc + 2])?;
-                    self.flag = ops::strict_eq(&a, &b);
-                    pc += 3;
+                    self.flag = self.regs.strict_eq(w1, w2)?;
+                    pc = legacy_cond_jump_w(w3, w4, pc + 3, self.flag);
                 }
                 9 => {
                     // CLT: a < b (reference GreaterThan name)
-                    let a = self.regs.get(code[pc + 1])?;
-                    let b = self.regs.get(code[pc + 2])?;
-                    self.flag = legacy_cmp_lt(&a, &b)?;
-                    pc += 3;
+                    self.flag = self.regs.cmp_lt(w1, w2)?;
+                    pc = legacy_cond_jump_w(w3, w4, pc + 3, self.flag);
                 }
                 10 => {
                     // CGT: a > b
-                    let a = self.regs.get(code[pc + 1])?;
-                    let b = self.regs.get(code[pc + 2])?;
-                    self.flag = legacy_cmp_gt(&a, &b)?;
-                    pc += 3;
+                    self.flag = self.regs.cmp_gt(w1, w2)?;
+                    pc = legacy_cond_jump_w(w3, w4, pc + 3, self.flag);
                 }
                 11 => {
                     // SETF
                     let f = self.flag;
-                    self.regs.set(code[pc + 1], Value::bool(f))?;
+                    self.regs.set(w1, Value::bool(f))?;
                     pc += 2;
                 }
                 12 => {
                     // SETNF
                     let f = !self.flag;
-                    self.regs.set(code[pc + 1], Value::bool(f))?;
+                    self.regs.set(w1, Value::bool(f))?;
                     pc += 2;
                 }
                 13 => {
                     // LNOT
-                    let v = self.regs.get(code[pc + 1])?;
-                    self.regs
-                        .set(code[pc + 1], Value::bool(!legacy_truthy(&v)))?;
+                    let b = self.regs.truthy(w1)?;
+                    self.regs.set(w1, Value::bool(!b))?;
                     pc += 2;
                 }
                 14 => {
@@ -2401,7 +2941,7 @@ impl<'a> LegacyRun<'a> {
                 }
                 15 => {
                     // JF
-                    let off = code[pc + 1];
+                    let off = w1;
                     if self.flag {
                         pc = (pc as isize + off as isize) as usize;
                     } else {
@@ -2410,7 +2950,7 @@ impl<'a> LegacyRun<'a> {
                 }
                 16 => {
                     // JNF
-                    let off = code[pc + 1];
+                    let off = w1;
                     if !self.flag {
                         pc = (pc as isize + off as isize) as usize;
                     } else {
@@ -2419,7 +2959,7 @@ impl<'a> LegacyRun<'a> {
                 }
                 17 => {
                     // JMP
-                    let off = code[pc + 1];
+                    let off = w1;
                     pc = (pc as isize + off as isize) as usize;
                 }
                 18..=81 => {
@@ -2431,7 +2971,7 @@ impl<'a> LegacyRun<'a> {
                         // INC/DEC
                         match variant {
                             0 => {
-                                let reg = code[pc + 1];
+                                let reg = w1;
                                 let delta = if group == 0 { 1 } else { -1 };
                                 let slot = self.regs.idx(reg)?;
                                 match self.regs.regs.get_mut(slot) {
@@ -2449,9 +2989,9 @@ impl<'a> LegacyRun<'a> {
                             1 => {
                                 // PD: res, obj, data
                                 self.operate_property_direct(
-                                    code[pc + 1],
-                                    code[pc + 2],
-                                    code[pc + 3],
+                                    w1,
+                                    w2,
+                                    w3,
                                     group,
                                     None,
                                 )?;
@@ -2460,9 +3000,9 @@ impl<'a> LegacyRun<'a> {
                             2 => {
                                 // PI: res, obj, idx
                                 self.operate_property_indirect(
-                                    code[pc + 1],
-                                    code[pc + 2],
-                                    code[pc + 3],
+                                    w1,
+                                    w2,
+                                    w3,
                                     group,
                                     None,
                                 )?;
@@ -2470,47 +3010,47 @@ impl<'a> LegacyRun<'a> {
                             }
                             _ => {
                                 // P: res, obj
-                                self.operate_property_default(code[pc + 1], code[pc + 2], group, None)?;
+                                self.operate_property_default(w1, w2, group, None)?;
                                 pc += 3;
                             }
                         }
                     } else {
                         match variant {
                             0 => {
-                                let dst = code[pc + 1];
-                                let src = code[pc + 2];
+                                let dst = w1;
+                                let src = w2;
                                 self.reg_bin_op(group, dst, src)?;
                                 pc += 3;
                             }
                             1 => {
                                 // PD: res, obj, data, rhs
                                 self.operate_property_direct(
-                                    code[pc + 1],
-                                    code[pc + 2],
-                                    code[pc + 3],
+                                    w1,
+                                    w2,
+                                    w3,
                                     group,
-                                    Some(code[pc + 4]),
+                                    Some(w4),
                                 )?;
                                 pc += 5;
                             }
                             2 => {
                                 // PI: res, obj, idx, rhs
                                 self.operate_property_indirect(
-                                    code[pc + 1],
-                                    code[pc + 2],
-                                    code[pc + 3],
+                                    w1,
+                                    w2,
+                                    w3,
                                     group,
-                                    Some(code[pc + 4]),
+                                    Some(w4),
                                 )?;
                                 pc += 5;
                             }
                             _ => {
                                 // P: res, obj, rhs
                                 self.operate_property_default(
-                                    code[pc + 1],
-                                    code[pc + 2],
+                                    w1,
+                                    w2,
                                     group,
-                                    Some(code[pc + 3]),
+                                    Some(w3),
                                 )?;
                                 pc += 4;
                             }
@@ -2519,49 +3059,49 @@ impl<'a> LegacyRun<'a> {
                 }
                 82 => {
                     // BNOT
-                    let v = self.regs.get(code[pc + 1])?;
+                    let v = self.regs.get(w1)?;
                     let i = legacy_as_integer(&v)?;
-                    self.regs.set(code[pc + 1], Value::Integer(!i))?;
+                    self.regs.set(w1, Value::Integer(!i))?;
                     pc += 2;
                 }
                 83 => {
                     // TYPEOF
-                    let v = self.regs.get(code[pc + 1])?;
+                    let v = self.regs.get(w1)?;
                     let s = ops::type_of(&v);
-                    self.regs.set(code[pc + 1], Value::string(s))?;
+                    self.regs.set(w1, Value::string(s))?;
                     pc += 2;
                 }
                 84 => {
                     // TYPEOFD res, obj, data
-                    let obj = self.regs.get(code[pc + 2])?;
-                    let name = ctx_data_str(&ctx_local, code[pc + 3])?;
+                    let obj = self.regs.get(w2)?;
+                    let name = ctx_data_str(&ctx_local, w3)?;
                     let caller = self.caller_this();
                     let r = match get_prop_opt_ex(self.vm, &obj, &name, false, caller, true)? {
                         Some(v) => Value::string(ops::type_of(&v)),
                         None => Value::string("undefined"),
                     };
-                    if code[pc + 1] != 0 {
-                        self.regs.set(code[pc + 1], r)?;
+                    if w1 != 0 {
+                        self.regs.set(w1, r)?;
                     }
                     pc += 4;
                 }
                 85 => {
                     // TYPEOFI res, obj, idx
-                    let obj = self.regs.get(code[pc + 2])?;
-                    let idx = self.regs.get(code[pc + 3])?;
+                    let obj = self.regs.get(w2)?;
+                    let idx = self.regs.get(w3)?;
                     let caller = self.caller_this();
                     let r = match get_index_opt_ex(self.vm, &obj, &idx, false, caller, true)? {
                         Some(v) => Value::string(ops::type_of(&v)),
                         None => Value::string("undefined"),
                     };
-                    if code[pc + 1] != 0 {
-                        self.regs.set(code[pc + 1], r)?;
+                    if w1 != 0 {
+                        self.regs.set(w1, r)?;
                     }
                     pc += 4;
                 }
                 86 => {
                     // EVAL
-                    let reg = code[pc + 1];
+                    let reg = w1;
                     let v = self.regs.get(reg)?;
                     let src = legacy_as_string(&v)?;
                     let res = if src.is_empty() {
@@ -2574,7 +3114,7 @@ impl<'a> LegacyRun<'a> {
                 }
                 87 => {
                     // EEXP
-                    let reg = code[pc + 1];
+                    let reg = w1;
                     let v = self.regs.get(reg)?;
                     let src = legacy_as_string(&v)?;
                     if !src.is_empty() {
@@ -2584,8 +3124,8 @@ impl<'a> LegacyRun<'a> {
                 }
                 88 => {
                     // CHKINS (name, target)
-                    let name_v = self.regs.get(code[pc + 2])?;
-                    let targ = self.regs.get(code[pc + 1])?;
+                    let name_v = self.regs.get(w2)?;
+                    let targ = self.regs.get(w1)?;
                     let name = match &name_v {
                         Value::String(s) => Some(s.to_string()),
                         Value::Void => None,
@@ -2595,12 +3135,12 @@ impl<'a> LegacyRun<'a> {
                         Some(n) => self.vm.instanceof_named(&targ, &n),
                         None => false,
                     };
-                    self.regs.set(code[pc + 1], Value::bool(r))?;
+                    self.regs.set(w1, Value::bool(r))?;
                     pc += 3;
                 }
                 89 => {
                     // ASC
-                    let v = self.regs.get(code[pc + 1])?;
+                    let v = self.regs.get(w1)?;
                     let code_point = match &v {
                         Value::Void => 0i64,
                         Value::Octet(_) => return Err(convert_error(&v, "String")),
@@ -2611,91 +3151,111 @@ impl<'a> LegacyRun<'a> {
                             .map(|c| c as i64)
                             .unwrap_or(0),
                     };
-                    self.regs.set(code[pc + 1], Value::Integer(code_point))?;
+                    self.regs.set(w1, Value::Integer(code_point))?;
                     pc += 2;
                 }
                 90 => {
                     // CHR
-                    let v = self.regs.get(code[pc + 1])?;
+                    let v = self.regs.get(w1)?;
                     let n = legacy_as_integer(&v)? as u32;
                     let s = char::from_u32(n).map(|c| c.to_string()).unwrap_or_default();
-                    self.regs.set(code[pc + 1], Value::string(s))?;
+                    self.regs.set(w1, Value::string(s))?;
                     pc += 2;
                 }
                 91 => {
                     // NUM
-                    let v = self.regs.get(code[pc + 1])?;
+                    let v = self.regs.get(w1)?;
                     let nv = legacy_to_number(&v)?;
-                    self.regs.set(code[pc + 1], nv)?;
+                    self.regs.set(w1, nv)?;
                     pc += 2;
                 }
                 92 => {
                     // CHS
-                    let v = self.regs.get(code[pc + 1])?;
+                    let v = self.regs.get(w1)?;
                     let nv = legacy_changesign(&v)?;
-                    self.regs.set(code[pc + 1], nv)?;
+                    self.regs.set(w1, nv)?;
                     pc += 2;
                 }
                 93 => {
                     // INV
-                    let v = self.regs.get(code[pc + 1])?;
+                    let v = self.regs.get(w1)?;
                     let r = match &v {
                         Value::Null => return Err(null_access()),
                         Value::Object(_) => self.vm.invalidate_value(v.clone())?,
                         _ => false,
                     };
-                    self.regs.set(code[pc + 1], Value::bool(r))?;
+                    self.regs.set(w1, Value::bool(r))?;
                     pc += 2;
                 }
                 94 => {
                     // CHKINV
-                    let v = self.regs.get(code[pc + 1])?;
+                    let v = self.regs.get(w1)?;
                     let r = match &v {
                         Value::Null => return Err(null_access()),
                         Value::Object(_) => self.vm.is_valid_value(&v),
                         _ => true,
                     };
-                    self.regs.set(code[pc + 1], Value::bool(r))?;
+                    self.regs.set(w1, Value::bool(r))?;
                     pc += 2;
                 }
                 95 => {
                     // INT
-                    let v = self.regs.get(code[pc + 1])?;
+                    let v = self.regs.get(w1)?;
                     let i = legacy_as_integer(&v)?;
-                    self.regs.set(code[pc + 1], Value::Integer(i))?;
+                    self.regs.set(w1, Value::Integer(i))?;
                     pc += 2;
                 }
                 96 => {
                     // REAL
-                    let v = self.regs.get(code[pc + 1])?;
+                    let v = self.regs.get(w1)?;
                     let r = legacy_as_real(&v)?;
-                    self.regs.set(code[pc + 1], Value::Real(r))?;
+                    self.regs.set(w1, Value::Real(r))?;
                     pc += 2;
                 }
                 97 => {
                     // STR
-                    let v = self.regs.get(code[pc + 1])?;
+                    let v = self.regs.get(w1)?;
                     let s = legacy_as_string(&v)?;
-                    self.regs.set(code[pc + 1], Value::string(s))?;
+                    self.regs.set(w1, Value::string(s))?;
                     pc += 2;
                 }
                 98 => {
                     // OCTET
-                    let v = self.regs.get(code[pc + 1])?;
+                    let v = self.regs.get(w1)?;
                     let nv = match v {
                         Value::Octet(_) => v,
                         Value::Void => Value::Octet(Rc::from(&[][..])),
                         other => return Err(convert_error(&other, "Octet")),
                     };
-                    self.regs.set(code[pc + 1], nv)?;
+                    self.regs.set(w1, nv)?;
                     pc += 2;
                 }
                 99 | 102 => {
                     // CALL / NEW
-                    let res_reg = code[pc + 1];
-                    let fn_reg = code[pc + 2];
-                    let (args, slots, consumed) = self.collect_call_args(code, pc + 3)?;
+                    let res_reg = w1;
+                    let fn_reg = w2;
                     let callee = self.regs.get(fn_reg)?;
+                    // Fast path: direct call to a plain legacy script closure.
+                    if op == 99 {
+                        if let Value::Object(fid) = &callee {
+                            let fid = *fid;
+                            if let Some((ctx, bound_this, canonical)) =
+                                fast_legacy_closure_info(self.vm, fid)
+                            {
+                                let call_this = bound_this.or(Some(self.caller_this()));
+                                let self_obj = canonical.or(Some(fid));
+                                let (args, consumed) =
+                                    self.collect_call_args_no_slots(code, pc + 3)?;
+                                let r = exec_legacy(self.vm, ctx, call_this, args, 0, self_obj)?;
+                                if res_reg != 0 {
+                                    self.regs.set(res_reg, r)?;
+                                }
+                                pc += 3 + consumed;
+                                continue;
+                            }
+                        }
+                    }
+                    let (args, slots, consumed) = self.collect_call_args(code, pc + 3)?;
                     let caller = self.caller_this();
                     let (r, writes) = if op == 99 {
                         call_function_explicit(self.vm, &callee, args, caller)?
@@ -2715,20 +3275,113 @@ impl<'a> LegacyRun<'a> {
                 }
                 100 | 101 => {
                     // CALLD / CALLI
-                    let res_reg = code[pc + 1];
-                    let obj_reg = code[pc + 2];
-                    let name_operand = code[pc + 3];
-                    let (args, slots, consumed) = self.collect_call_args(code, pc + 4)?;
+                    let res_reg = w1;
+                    let obj_reg = w2;
+                    let name_operand = w3;
                     let receiver = self.regs.get(obj_reg)?;
                     let owned_name: String;
-let name: &str = if op == 100 {
+                    let name: &str = if op == 100 {
                         ctx_data_str(&ctx_local, name_operand)?
                     } else {
                         let nv = self.regs.get(name_operand)?;
                         owned_name = legacy_as_string(&nv)?;
                         &owned_name
                     };
-                    let explicit_this = closure_bound_this(self.vm, &receiver).unwrap_or(self.caller_this());
+                    let explicit_this =
+                        closure_bound_this(self.vm, &receiver).unwrap_or(self.caller_this());
+                    // Fast path: ordinary object data member holding a plain
+                    // legacy script closure. Identifier calls go through the
+                    // this-proxy object, so resolve on the caller's this first
+                    // (then globals) like the generic proxy FuncCall path.
+                    if op == 100
+                        && !trace_method_enabled(name)
+                        && parse_array_index_name(name).is_none()
+                    {
+                        if let Value::Object(rid) = &receiver {
+                            let rid = *rid;
+                            let mut default_this = if self.vm.is_class_object(rid) {
+                                explicit_this
+                            } else {
+                                rid
+                            };
+                            let mut fid_opt: Option<ObjId> = None;
+                            if self.vm.is_legacy_proxy(rid) {
+                                let t = explicit_this;
+                                let own_only = self.vm.legacy_in_class_init(t);
+                                if own_only {
+                                    if let Some(h) = self.vm.resolve_own_member(t, name) {
+                                        if let PropSlot::Data(Value::Object(fid)) = h.slot {
+                                            fid_opt = Some(fid);
+                                        }
+                                    }
+                                } else if let Some(fid) = self.vm.member_closure_probe(t, name) {
+                                    fid_opt = Some(fid);
+                                } else {
+                                    // Full resolution fallback: a non-closure
+                                    // member on t still shadows globals.
+                                    let hit = match self.vm.resolve_member(t, name).ok().flatten()
+                                    {
+                                        Some(h) => Some(h),
+                                        None if t != self.vm.globals => self
+                                            .vm
+                                            .resolve_member(self.vm.globals, name)
+                                            .ok()
+                                            .flatten(),
+                                        None => None,
+                                    };
+                                    if let Some(h) = hit {
+                                        if let PropSlot::Data(Value::Object(fid)) = h.slot {
+                                            fid_opt = Some(fid);
+                                        }
+                                    }
+                                }
+                                default_this = explicit_this;
+                            } else if self
+                                .vm
+                                .arena
+                                .get(rid)
+                                .map(|o| !o.invalidated)
+                                .unwrap_or(false)
+                            {
+                                fid_opt = match self.vm.member_closure_probe(rid, name) {
+                                    Some(fid) => Some(fid),
+                                    None => self
+                                        .vm
+                                        .resolve_member(rid, name)
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|h| match h.slot {
+                                            PropSlot::Data(Value::Object(fid)) => Some(fid),
+                                            _ => None,
+                                        }),
+                                };
+                            }
+                            if let Some(fid) = fid_opt {
+                                if let Some((ctx, bound_this, canonical)) =
+                                    fast_legacy_closure_info(self.vm, fid)
+                                {
+                                    let call_this = bound_this.or(Some(default_this));
+                                    let self_obj = canonical.or(Some(fid));
+                                    let (args, consumed) =
+                                        self.collect_call_args_no_slots(code, pc + 4)?;
+                                    let r = exec_legacy(
+                                        self.vm,
+                                        ctx,
+                                        call_this,
+                                        args,
+                                        0,
+                                        self_obj,
+                                    )?;
+                                    if res_reg != 0 {
+                                        self.regs.set(res_reg, r)?;
+                                    }
+                                    pc += 4 + consumed;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    let (args, slots, consumed) = self.collect_call_args(code, pc + 4)?;
                     let (r, writes) = call_member_explicit(
                         self.vm,
                         &receiver,
@@ -2745,9 +3398,26 @@ let name: &str = if op == 100 {
                 }
                 103 | 110 => {
                     // GPD / GPDS
-                    let res = code[pc + 1];
-                    let obj = self.regs.get(code[pc + 2])?;
-                    let name = ctx_data_str(&ctx_local, code[pc + 3])?;
+                    let res = w1;
+                    let obj = self.regs.get(w2)?;
+                    let name = ctx_data_str(&ctx_local, w3)?;
+                    if let Value::Object(id) = &obj {
+                        let id = *id;
+                        if !self.vm.is_legacy_proxy(id) {
+                            if let Some(o) = self.vm.arena.get(id) {
+                                if !o.invalidated {
+                                    if let Some(PropSlot::Data(v)) = o.props.get(name) {
+                                        if !matches!(v, Value::Object(_)) {
+                                            let v = v.clone();
+                                            self.regs.set(res, v)?;
+                                            pc += 4;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let caller = self.caller_this();
                     let v = get_prop_required(
                         self.vm,
@@ -2761,11 +3431,44 @@ let name: &str = if op == 100 {
                 }
                 104 | 105 | 106 | 111 => {
                     // SPD, SPDE, SPDEH, SPDS
-                    let obj = self.regs.get(code[pc + 1])?;
-                    let name = ctx_data_str(&ctx_local, code[pc + 2])?;
-                    let val = self.regs.get(code[pc + 3])?;
+                    let obj = self.regs.get(w1)?;
+                    let name = ctx_data_str(&ctx_local, w2)?;
+                    let val = self.regs.get(w3)?;
                     let ensure = op != 104;
                     let ignoreprop = op == 111;
+                    if !ignoreprop {
+                        if let Value::Object(id) = &obj {
+                            let id = *id;
+                            if !self.vm.is_legacy_proxy(id)
+                                && !self.vm.is_prop_sticky(id, name)
+                                && (self.vm.call_missing.is_empty()
+                                    || !self.vm.call_missing.contains(&id))
+                            {
+                                if let Some(o) = self.vm.arena.get_mut(id) {
+                                    if !o.invalidated {
+                                        if let Some(slot) = o.props.get_mut(name) {
+                                            match slot {
+                                                PropSlot::Data(v)
+                                                    if !matches!(v, Value::Object(_)) =>
+                                                {
+                                                    *v = val;
+                                                    pc += 4;
+                                                    continue;
+                                                }
+                                                PropSlot::NativeMethod(_)
+                                                | PropSlot::NativeCtor(_) => {
+                                                    *slot = PropSlot::Data(val);
+                                                    pc += 4;
+                                                    continue;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let caller = self.caller_this();
                     set_prop_required(
                         self.vm,
@@ -2780,9 +3483,9 @@ let name: &str = if op == 100 {
                 }
                 107 | 112 => {
                     // GPI / GPIS
-                    let res = code[pc + 1];
-                    let obj = self.regs.get(code[pc + 2])?;
-                    let idx = self.regs.get(code[pc + 3])?;
+                    let res = w1;
+                    let obj = self.regs.get(w2)?;
+                    let idx = self.regs.get(w3)?;
                     let caller = self.caller_this();
                     let v = get_index_required(
                         self.vm,
@@ -2796,9 +3499,9 @@ let name: &str = if op == 100 {
                 }
                 108 | 109 | 113 => {
                     // SPI, SPIE, SPIS
-                    let obj = self.regs.get(code[pc + 1])?;
-                    let idx = self.regs.get(code[pc + 2])?;
-                    let val = self.regs.get(code[pc + 3])?;
+                    let obj = self.regs.get(w1)?;
+                    let idx = self.regs.get(w2)?;
+                    let val = self.regs.get(w3)?;
                     let ensure = op != 108;
                     let ignoreprop = op == 113;
                     let caller = self.caller_this();
@@ -2815,25 +3518,25 @@ let name: &str = if op == 100 {
                 }
                 114 => {
                     // SETP
-                    let target = self.regs.get(code[pc + 1])?;
-                    let val = self.regs.get(code[pc + 2])?;
+                    let target = self.regs.get(w1)?;
+                    let val = self.regs.get(w2)?;
                     let caller = self.caller_this();
                     default_prop_set(self.vm, &target, caller, val)?;
                     pc += 3;
                 }
                 115 => {
                     // GETP
-                    let target = self.regs.get(code[pc + 2])?;
+                    let target = self.regs.get(w2)?;
                     let caller = self.caller_this();
                     let v = default_prop_get(self.vm, &target, caller)?;
-                    self.regs.set(code[pc + 1], v)?;
+                    self.regs.set(w1, v)?;
                     pc += 3;
                 }
                 116 => {
                     // DELD
-                    let res = code[pc + 1];
-                    let obj = self.regs.get(code[pc + 2])?;
-                    let name = ctx_data_str(&ctx_local, code[pc + 3])?;
+                    let res = w1;
+                    let obj = self.regs.get(w2)?;
+                    let name = ctx_data_str(&ctx_local, w3)?;
                     let caller = self.caller_this();
                     let r = match delete_member(self.vm, &obj, &name, caller) {
                         Ok(b) => b,
@@ -2847,9 +3550,9 @@ let name: &str = if op == 100 {
                 }
                 117 => {
                     // DELI
-                    let res = code[pc + 1];
-                    let obj = self.regs.get(code[pc + 2])?;
-                    let idx = self.regs.get(code[pc + 3])?;
+                    let res = w1;
+                    let obj = self.regs.get(w2)?;
+                    let idx = self.regs.get(w3)?;
                     let caller = self.caller_this();
                     let r = delete_index_exact(self.vm, &obj, &idx, caller)?;
                     if res != 0 {
@@ -2859,7 +3562,7 @@ let name: &str = if op == 100 {
                 }
                 118 => {
                     // SRV
-                    let v = self.regs.get(code[pc + 1])?;
+                    let v = self.regs.get(w1)?;
                     self.result = Some(v);
                     pc += 2;
                 }
@@ -2871,8 +3574,8 @@ let name: &str = if op == 100 {
                 }
                 120 => {
                     // ENTRY catch_off, exreg
-                    let catch_off = code[pc + 1];
-                    let exreg = code[pc + 2];
+                    let catch_off = w1;
+                    let exreg = w2;
                     let catch_pc = (pc as isize + catch_off as isize) as usize;
                     if self.try_depth >= 64 {
                         return Err(TjsThrow::error(format!(
@@ -2903,13 +3606,13 @@ let name: &str = if op == 100 {
                 }
                 122 => {
                     // THROW
-                    let v = self.regs.get(code[pc + 1])?;
+                    let v = self.regs.get(w1)?;
                     return Err(TjsThrow::from_value(v));
                 }
                 123 => {
                     // CHGTHIS dst, src
-                    let dst = code[pc + 1];
-                    let src = code[pc + 2];
+                    let dst = w1;
+                    let src = w2;
                     let callee = self.regs.get(dst)?;
                     let ctxv = self.regs.get(src)?;
                     let new_ctx = match &ctxv {
@@ -2924,13 +3627,13 @@ let name: &str = if op == 100 {
                 124 => {
                     // GLOBAL
                     let g = Value::Object(self.vm.globals);
-                    self.regs.set(code[pc + 1], g)?;
+                    self.regs.set(w1, g)?;
                     pc += 2;
                 }
                 125 => {
                     // ADDCI: add class instance info to object in reg1
-                    let target = self.regs.get(code[pc + 1])?;
-                    let name_v = self.regs.get(code[pc + 2])?;
+                    let target = self.regs.get(w1)?;
+                    let name_v = self.regs.get(w2)?;
                     if let Value::Object(id) = target {
                         let name = match &name_v {
                             Value::String(s) => s.to_string(),
@@ -3084,7 +3787,7 @@ fn bind_closure_this(vm: &mut Vm, callee: Value, context: Option<ObjId>) -> Valu
             }
             let mut nfo = fo.clone();
             match &nfo.code {
-                FunctionCode::Stack(_) => {
+                FunctionCode::Reg(_) => {
                     nfo.this_obj = context;
                 }
                 FunctionCode::Legacy(_) => {
@@ -3106,7 +3809,7 @@ fn bind_closure_this(vm: &mut Vm, callee: Value, context: Option<ObjId>) -> Valu
                 ncd.canonical = Some(id);
             }
             ncd.this_obj = context;
-            let nid = vm.alloc_obj(ScriptObject::class(ncd));
+            let nid = vm.alloc_obj(ScriptObject::class(*ncd));
             Value::Object(nid)
         }
         Some(ObjectData::NativeFunction { func, this_obj }) => {
@@ -3171,7 +3874,7 @@ pub(crate) fn exec_legacy(
     vm: &mut Vm,
     ctx: Rc<LegacyContext>,
     this_obj: Option<ObjId>,
-    args: Vec<Value>,
+    mut args: Vec<Value>,
     start_ip: usize,
     self_obj: Option<ObjId>,
 ) -> Result<Value, TjsThrow> {
@@ -3189,23 +3892,92 @@ pub(crate) fn exec_legacy(
         .saturating_add(1)
         .saturating_add(ctx.max_frame_count.max(0) as usize);
     let mut regs = vm.legacy_reg_pool.pop().unwrap_or_default();
-    regs.clear();
-    if regs.capacity() < total {
-        regs.reserve(total);
+    if regs.len() > total {
+        regs.truncate(total);
+    } else if regs.len() < total {
+        if regs.capacity() < total {
+            regs.reserve(total);
+        }
+        regs.resize(total, Value::Void);
     }
-    regs.resize(total, Value::Void);
+    // Reset the pooled frame in one pass (drop old values and write Void).
+    for r in regs.iter_mut() {
+        *r = Value::Void;
+    }
     let mut state = LegacyRunState { regs, base };
 
     // Reference register layout: ra[-1] = objthis, ra[-2] = this-proxy.
-    state.set(-1, this_obj.map(Value::Object).unwrap_or(Value::Null))?;
+    let len0 = state.regs.len();
+    let v_this = this_obj.map(Value::Object).unwrap_or(Value::Null);
+    if base >= 1 && base - 1 < len0 {
+        state.regs[base - 1] = v_this;
+    } else {
+        state.set(-1, v_this)?;
+    }
     let proxy = vm.legacy_proxy();
-    state.set(-2, Value::Object(proxy))?;
-    state.set(0, Value::Void)?;
-
+    if base >= 2 && base - 2 < state.regs.len() {
+        state.regs[base - 2] = Value::Object(proxy);
+    } else {
+        state.set(-2, Value::Object(proxy))?;
+    }
+    let this_id = this_obj.unwrap_or(vm.globals);
+    let trace_func = {
+        use std::sync::OnceLock;
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if !*ENABLED.get_or_init(|| {
+            std::env::var("KRKR_RS_TRACE_TJSFUNC")
+                .map(|p| !p.is_empty())
+                .unwrap_or(false)
+        }) {
+            false
+        } else {
+            static FUNCS: OnceLock<Vec<String>> = OnceLock::new();
+            FUNCS
+                .get_or_init(|| {
+                    std::env::var("KRKR_RS_TRACE_TJSFUNC")
+                        .ok()
+                        .map(|p| {
+                            p.split(',')
+                                .filter(|x| !x.is_empty())
+                                .map(|x| x.to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+                .iter()
+                .any(|x| x == &ctx.name)
+        }
+    };
+    let trace_args = if trace_func { args.clone() } else { Vec::new() };
     let arg_count = ctx.arg_count.max(0);
-    for i in 0..arg_count {
-        let v = args.get(i as usize).cloned().unwrap_or(Value::Void);
-        state.set(-3 - i, v)?;
+    let base_i = base as isize;
+    if ctx.uses_full_args {
+        for i in 0..arg_count {
+            let v = args.get(i as usize).cloned().unwrap_or(Value::Void);
+            let slot = base_i - 3 - i as isize;
+            if slot >= 0 && (slot as usize) < state.regs.len() {
+                state.regs[slot as usize] = v;
+            } else {
+                state.set(-3 - i, v)?;
+            }
+        }
+    } else {
+        // Move arguments into the callee register window instead of cloning
+        // them (the argument list is not observable when the function has no
+        // ... / * rest usage).
+        for i in 0..arg_count {
+            let v = if (i as usize) < args.len() {
+                std::mem::replace(&mut args[i as usize], Value::Void)
+            } else {
+                Value::Void
+            };
+            let slot = base_i - 3 - i as isize;
+            if slot >= 0 && (slot as usize) < state.regs.len() {
+                state.regs[slot as usize] = v;
+            } else {
+                state.set(-3 - i, v)?;
+            }
+        }
     }
     if ctx.collapse_base >= 0 {
         let cb = ctx.collapse_base;
@@ -3217,28 +3989,10 @@ pub(crate) fn exec_legacy(
         let arr = crate::array::new_array_object(vm, tail);
         state.set(-3 - cb, Value::Object(arr))?;
     }
-
-    let this_id = this_obj.unwrap_or(vm.globals);
-    let trace_func = {
-        use std::sync::OnceLock;
-        static FUNCS: OnceLock<Option<Vec<String>>> = OnceLock::new();
-        FUNCS
-            .get_or_init(|| {
-                std::env::var("KRKR_RS_TRACE_TJSFUNC").ok().map(|p| {
-                    p.split(',')
-                        .filter(|x| !x.is_empty())
-                        .map(|x| x.to_string())
-                        .collect()
-                })
-            })
-            .as_ref()
-            .map(|list| list.iter().any(|x| x == &ctx.name))
-            .unwrap_or(false)
-    };
     if trace_func {
         eprintln!(
             "[tjsfunc-enter] {} ({}:{}) this={:?} args={:?}",
-            ctx.name, ctx.source_name, start_ip, this_obj, args
+            ctx.name, ctx.source_name, start_ip, this_obj, trace_args
         );
     }
     let mut run = LegacyRun {
@@ -3252,7 +4006,6 @@ pub(crate) fn exec_legacy(
         result: None,
         self_obj,
         try_depth: 0,
-        last_pc: 0,
     };
     run.vm.current_this.push(this_id);
     run.vm.trace_stack.push(crate::vm::TraceFrame::Legacy(ctx.clone()));
@@ -3288,8 +4041,7 @@ pub(crate) fn exec_legacy(
         Ok(LegacyOutcome::Next(_)) => Ok(run.result.take().unwrap_or(Value::Void)),
         Err(e) => Err(convert_reg_error(e, &ctx)),
     };
-    let mut back = std::mem::take(&mut run.regs.regs);
-    back.clear();
+    let back = std::mem::take(&mut run.regs.regs);
     if back.capacity() <= 4096 && run.vm.legacy_reg_pool.len() < 32 {
         run.vm.legacy_reg_pool.push(back);
     }

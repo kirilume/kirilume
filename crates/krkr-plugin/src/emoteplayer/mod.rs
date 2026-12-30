@@ -611,6 +611,14 @@ struct PlayerState {
     hit_height: f32,
     hit_ready: bool,
     getter_prepared_motion: Option<(u64, usize)>,
+    pose_cache_valid: bool,
+    pose_cache_tick: f64,
+    pose_cache_transform: Matrix4,
+    pose_cache_size: (usize, usize),
+    pose_cache_motion: Option<(u64, usize)>,
+    pose_cache_hit: Option<D3DPlayerHit>,
+    pose_cache_time: Option<std::time::Instant>,
+    pose_cache_vars: u64,
 }
 
 impl PlayerState {
@@ -662,6 +670,14 @@ impl PlayerState {
             hit_height: 0.0,
             hit_ready: false,
             getter_prepared_motion: None,
+            pose_cache_valid: false,
+            pose_cache_tick: -1.0,
+            pose_cache_transform: Matrix4::identity(),
+            pose_cache_size: (0, 0),
+            pose_cache_motion: None,
+            pose_cache_hit: None,
+            pose_cache_time: None,
+            pose_cache_vars: 0,
         }
     }
 }
@@ -1532,6 +1548,14 @@ fn draw_to_adaptor(vm: &mut Vm, this: ObjId, ad_id: ObjId) -> Result<Value, TjsT
         record_hit_frame(&mut st);
         (st.width, st.height)
     };
+    if debug_emote_enabled() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        if n % 120 == 0 {
+            eprintln!("[emote] draw_to_adaptor n={} size={}x{}", n, w, h);
+        }
+    }
     let need = (w as usize)
         .saturating_mul(h as usize)
         .saturating_mul(4);
@@ -1612,6 +1636,40 @@ fn draw_to_layer(vm: &mut Vm, this: ObjId, layer_id: ObjId) -> Result<Value, Tjs
         .saturating_mul(h as usize)
         .saturating_mul(4);
     let clear = canvas.len() != need || is_self_clear || liw < w || lih < h;
+    // Only publish via the GPU-direct path when the target layer is directly visible;
+    // invisible offscreen work layers are read/copied through LayerState::pixels and must keep pixels updated.
+    if clear && krkr_core::classes::layer_core::node_visible(vm, layer_id) {
+        let version = {
+            let lst = vm.native_state_mut::<LayerState>(layer_id)?;
+            if lst.image_width < w || lst.image_height < h {
+                let nw = lst.image_width.max(w);
+                let nh = lst.image_height.max(h);
+                lst.resize_image(nw, nh);
+            }
+            lst.touch_image();
+            lst.pixel_version
+        };
+        let gpu_direct = {
+            let st = vm.native_state_mut::<PlayerState>(this)?;
+            emote_gpu::render_emote_to_layer_frame(
+                &mut st.engine,
+                st.limit,
+                w as u32,
+                h as u32,
+                true,
+                layer_id,
+                version,
+            )
+        };
+        if gpu_direct {
+            if let Some(hh) = host_handle(vm) {
+                hh.borrow_mut().need_render = true;
+            }
+            let st = vm.native_state_mut::<PlayerState>(this)?;
+            st.soft_canvas = canvas;
+            return Ok(Value::Void);
+        }
+    }
     if canvas.len() != need {
         canvas.clear();
         canvas.resize(need, 0);
@@ -1949,7 +2007,7 @@ fn emote_player_hit_impl(
     } else {
         (None, arg_f64(args, 0), arg_f64(args, 1))
     };
-    let st = vm.native_state::<PlayerState>(this)?;
+    let st = vm.native_state_mut::<PlayerState>(this)?;
     let local = is_contains && label.is_some();
     let hit = match emote_hit_point(&st, x as f32, y as f32, local) {
         Some((nx, ny)) => st.engine.pose_contains_path(&[], nx, ny, label.as_deref()),
@@ -2221,7 +2279,7 @@ fn make_layer_getter(
     name: &str,
 ) -> Result<Value, TjsThrow> {
     let (sub_path, shape_area) = {
-        let st = vm.native_state::<PlayerState>(player)?;
+        let st = vm.native_state_mut::<PlayerState>(player)?;
         let sub = st.engine.pose_find_descendant(base_path, name);
         let area = if sub.is_none() {
             st.engine.pose_find_shape(base_path, name).map(|(_, a)| a)
@@ -2353,7 +2411,7 @@ fn mo_hit_impl(
     let Some(player_id) = player else {
         return Ok(Value::bool(false));
     };
-    let Ok(st) = vm.native_state::<PlayerState>(player_id) else {
+    let Ok(st) = vm.native_state_mut::<PlayerState>(player_id) else {
         return Ok(Value::bool(false));
     };
     let local = is_contains && label_arg.is_some();
@@ -3409,6 +3467,14 @@ fn d3d_set_clear_color(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value
 }
 fn d3d_capture(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     emote_trace("d3d_capture", args);
+    if debug_emote_enabled() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        if n % 120 == 0 {
+            eprintln!("[emote] d3d_capture n={}", n);
+        }
+    }
     let target_val = args.first().cloned().unwrap_or(Value::Void);
     let Some(lid) = resolve_layer(vm, &target_val) else {
         return Ok(Value::Void);
@@ -3517,6 +3583,46 @@ pub(crate) fn d3d_emote_prepare(
     if width == 0 || height == 0 {
         return Ok(None);
     }
+    let model = st.engine.main_file.clone().unwrap();
+    let motion_key = st
+        .engine
+        .main_motion
+        .as_ref()
+        .map(|(f, i)| (f.uid(), *i));
+    let tick = if model.variable_names.is_empty() {
+        st.clock_passed
+    } else {
+        0.0
+    };
+    // Decouple pose updates from rendering: E-mote animation is authored at
+    // ~60fps; at higher render rates reuse the last pose/mesh between updates.
+    let vars_sig = if model.variable_names.is_empty() {
+        0
+    } else {
+        st.engine.variables_signature()
+    };
+    let now = std::time::Instant::now();
+    let approx_eq = |a: &Matrix4, b: &Matrix4| {
+        a.m.iter()
+            .zip(b.m.iter())
+            .all(|(x, y)| (x - y).abs() <= 0.5)
+    };
+    if st.pose_cache_valid
+        && st.pose_cache_motion == motion_key
+        && approx_eq(&st.pose_cache_transform, &transform)
+        && st.pose_cache_size == (width, height)
+        && st.pose_cache_vars == vars_sig
+        && (st.pose_cache_tick == tick
+            || st
+                .pose_cache_time
+                .map(|t| now.duration_since(t).as_secs_f64() < 1.0 / 60.0)
+                .unwrap_or(false))
+    {
+        if let Some(hit) = st.pose_cache_hit {
+            let limit = st.limit;
+            return Ok(Some((hit, limit)));
+        }
+    }
     st.width = width as i64;
     st.height = height as i64;
     st.limit.origin_x = 0.0;
@@ -3528,16 +3634,10 @@ pub(crate) fn d3d_emote_prepare(
     st.limit.z_max = (st.engine.get_z_max() * 2.0).max(30.0);
     st.target_trans = transform;
     update_trans_mat(&mut st);
-    let model = st.engine.main_file.clone().unwrap();
     let mut methods = vec![st.render_method.clone()];
     if model.is_mirror {
         methods[0].attachMat = emote_scale(&methods[0].attachMat, -1.0, 1.0, 1.0);
     }
-    let tick = if model.variable_names.is_empty() {
-        st.clock_passed
-    } else {
-        0.0
-    };
     st.engine.progress(tick as f32, &methods, st.limit);
     record_hit_frame(&mut st);
     let hit = D3DPlayerHit {
@@ -3546,6 +3646,14 @@ pub(crate) fn d3d_emote_prepare(
         height: if st.limit.view_h > 0.0 { st.limit.view_h } else { st.limit.height },
         animating: player_animating_of(&st),
     };
+    st.pose_cache_valid = true;
+    st.pose_cache_tick = tick;
+    st.pose_cache_transform = transform;
+    st.pose_cache_size = (width, height);
+    st.pose_cache_motion = motion_key;
+    st.pose_cache_hit = Some(hit);
+    st.pose_cache_time = Some(now);
+    st.pose_cache_vars = vars_sig;
     let limit = st.limit;
     Ok(Some((hit, limit)))
 }
@@ -3580,7 +3688,7 @@ pub(crate) fn d3d_emote_draw_direct(
 }
 
 pub(crate) fn d3d_emote_hit(
-    vm: &Vm,
+    vm: &mut Vm,
     core: ObjId,
     hit: &D3DPlayerHit,
     label: Option<&str>,
@@ -3600,7 +3708,7 @@ pub(crate) fn d3d_emote_hit(
     if !nx.is_finite() || !ny.is_finite() || nx < -1.0 || nx >= 1.0 || ny < -1.0 || ny >= 1.0 {
         return false;
     }
-    let Ok(st) = vm.native_state::<PlayerState>(core) else {
+    let Ok(st) = vm.native_state_mut::<PlayerState>(core) else {
         return false;
     };
     st.engine.hit_contains(0, nx, ny, label)

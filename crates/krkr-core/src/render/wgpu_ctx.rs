@@ -28,11 +28,15 @@ pub struct FrameTexture {
     pub view: wgpu::TextureView,
     pub width: u32,
     pub height: u32,
+    /// Unique id assigned when each frame texture is created, used to cache the present bind group.
+    pub id: u64,
 }
 
 struct SurfaceState {
     surface: Option<wgpu::Surface<'static>>,
     config: Option<wgpu::SurfaceConfiguration>,
+    /// Frame texture id and bind group used by the most recent present.
+    present_bg: Option<(u64, wgpu::BindGroup)>,
 }
 
 pub struct WgpuHost {
@@ -171,6 +175,9 @@ impl WgpuHost {
         let (device, queue) = match adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("krkr-wgpu"),
+                // Use the MemoryUsage hint: D3D12 suballocation block sizes drop from 256MB/64MB to 8MB/4MB,
+                // avoiding hundreds of MB of resident GPU heap for small textures/buffers.
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
                 ..Default::default()
             })
             .await
@@ -221,12 +228,40 @@ impl WgpuHost {
             let caps = surface.get_capabilities(&adapter);
             let format = choose_surface_format(&caps).unwrap_or(wgpu::TextureFormat::Bgra8Unorm);
             let size = win.inner_size();
+            let want_mode = std::env::var("KRKR_RS_PRESENT_MODE")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let present_mode = match want_mode.as_str() {
+                "immediate" | "now" | "off" => {
+                    if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+                        wgpu::PresentMode::Immediate
+                    } else if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+                        wgpu::PresentMode::Mailbox
+                    } else {
+                        wgpu::PresentMode::AutoVsync
+                    }
+                }
+                "mailbox" => {
+                    if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+                        wgpu::PresentMode::Mailbox
+                    } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+                        wgpu::PresentMode::Immediate
+                    } else {
+                        wgpu::PresentMode::AutoVsync
+                    }
+                }
+                _ => wgpu::PresentMode::AutoVsync,
+            };
+            if std::env::var_os("KRKR_RS_DEBUG_GPU_LAYERS").is_some() {
+                eprintln!("[wgpu] caps present_modes={:?} chosen={:?}", caps.present_modes, present_mode);
+            }
             let cfg = wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 format,
                 width: size.width.max(1),
                 height: size.height.max(1),
-                present_mode: wgpu::PresentMode::AutoVsync,
+                present_mode,
                 desired_maximum_frame_latency: 2,
                 alpha_mode: caps
                     .alpha_modes
@@ -295,7 +330,11 @@ impl WgpuHost {
             present_layout,
             present_pipeline,
             sampler,
-            state: Mutex::new(SurfaceState { surface, config }),
+            state: Mutex::new(SurfaceState {
+                surface,
+                config,
+                present_bg: None,
+            }),
             window,
         })
     }
@@ -341,11 +380,13 @@ impl WgpuHost {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         FrameTexture {
             texture,
             view,
             width,
             height,
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -383,9 +424,15 @@ impl WgpuHost {
     /// same layout as the reference window texture compositor). No-op when
     /// the runtime has no surface (headless/offscreen harness).
     pub fn present_frame(&self, frame: &FrameTexture) {
+        self.present_frame_with(frame, None);
+    }
+
+    /// Present with an optional already-recorded command buffer submitted in
+    /// the same queue submission (saves one submit per frame on native).
+    pub fn present_frame_with(&self, frame: &FrameTexture, pre: Option<wgpu::CommandBuffer>) {
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = frame;
+            let _ = (frame, pre);
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -397,7 +444,7 @@ impl WgpuHost {
             return;
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let SurfaceState { surface, config } = &mut *st;
+        let SurfaceState { surface, config, present_bg } = &mut *st;
         let Some(surface) = surface.as_ref() else {
             return;
         };
@@ -421,20 +468,28 @@ impl WgpuHost {
             }
             Err(_) => return,
         };
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("krkr-present-bind"),
-            layout: &self.present_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&frame.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
+        // Reuse the present bind group while the frame texture is unchanged to avoid per-frame resource creation.
+        let bind_group = match present_bg {
+            Some((id, bg)) if *id == frame.id => bg.clone(),
+            _ => {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("krkr-present-bind"),
+                    layout: &self.present_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&frame.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                    ],
+                });
+                *present_bg = Some((frame.id, bg.clone()));
+                bg
+            }
+        };
         let view = out
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -479,7 +534,11 @@ impl WgpuHost {
                 rpass.draw(0..3, 0..1);
             }
         }
-        self.queue.submit(Some(encoder.finish()));
+        let present_cb = encoder.finish();
+        match pre {
+            Some(pre_cb) => self.queue.submit([pre_cb, present_cb]),
+            None => self.queue.submit([present_cb]),
+        };
         drop(st);
         out.present();
         }
