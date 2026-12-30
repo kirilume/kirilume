@@ -59,7 +59,7 @@ static FRAME_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
 /// Take a frame buffer of exactly `need` bytes from the reuse pool (or a
 /// fresh allocation).
-fn take_frame_buf(need: usize) -> Vec<u8> {
+pub(crate) fn take_frame_buf(need: usize) -> Vec<u8> {
     let mut pool = FRAME_POOL.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(pos) = pool.iter().position(|b| b.len() == need) {
         return pool.swap_remove(pos);
@@ -82,6 +82,134 @@ pub fn recycle_frame_buffer(buf: Vec<u8>) {
     let mut pool = FRAME_POOL.lock().unwrap_or_else(|e| e.into_inner());
     if pool.len() < 4 {
         pool.push(buf);
+    }
+}
+
+/// A frame readback in flight: a texture->buffer copy has been submitted and
+/// an async map requested. The CPU pixels are collected later with
+/// PendingReadback::finish, so GPU work overlaps the next tick / UI present.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct PendingReadback {
+    pub width: u32,
+    pub height: u32,
+    buffer: wgpu::Buffer,
+    padded: usize,
+    unpadded: usize,
+    rx: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    started: std::time::Instant,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static PIPE_BUFFERS: Mutex<Vec<(u64, wgpu::Buffer)>> = Mutex::new(Vec::new());
+
+/// Submit a texture->buffer copy + async map for a frame texture.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn readback_start(host: &WgpuHost, frame: &FrameTexture) -> Option<PendingReadback> {
+    let (w, h) = (frame.width, frame.height);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let unpadded = (w * 4) as usize;
+    let padded = (unpadded + 255) & !255;
+    let need = (padded * h as usize) as u64;
+    let buffer = {
+        let mut pool = PIPE_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+        match pool.iter().position(|(cap, _)| *cap >= need) {
+            Some(pos) => pool.swap_remove(pos).1,
+            None => host.device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("krkr-readback-pipe"),
+                size: need.max(1),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }),
+        }
+    };
+    let mut encoder = host
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("krkr-readback-pipe-encoder"),
+        });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &frame.texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded as u32),
+                rows_per_image: Some(h),
+            },
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    host.queue().submit(Some(encoder.finish()));
+    let slice = buffer.slice(0..need);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    Some(PendingReadback {
+        width: w,
+        height: h,
+        buffer,
+        padded,
+        unpadded,
+        rx,
+        started: std::time::Instant::now(),
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PendingReadback {
+    /// Wait (usually already done) for the readback and copy the pixels out.
+    pub fn finish(self, host: &WgpuHost) -> Option<(u32, u32, Vec<u8>)> {
+        loop {
+            let _ = host.device().poll(wgpu::PollType::Poll);
+            match self.rx.try_recv() {
+                Ok(Ok(())) => break,
+                Ok(Err(_)) => return None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    if self.started.elapsed() > std::time::Duration::from_secs(5) {
+                        return None;
+                    }
+                    std::thread::yield_now();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+            }
+        }
+        let need = (self.padded * self.height as usize) as u64;
+        let slice = self.buffer.slice(0..need);
+        let data = slice.get_mapped_range();
+        let total = self.unpadded * self.height as usize;
+        let mut out = take_frame_buf(total);
+        if self.unpadded == self.padded {
+            out.copy_from_slice(&data[..total]);
+        } else {
+            for y in 0..self.height as usize {
+                let row = &data[y * self.padded..y * self.padded + self.unpadded];
+                out[y * self.unpadded..(y + 1) * self.unpadded].copy_from_slice(row);
+            }
+        }
+        for p in out.chunks_exact_mut(4) {
+            p[3] = 255;
+        }
+        drop(data);
+        self.buffer.unmap();
+        {
+            let mut pool = PIPE_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < 2 {
+                pool.push((need, self.buffer.clone()));
+            }
+        }
+        Some((self.width, self.height, out))
     }
 }
 

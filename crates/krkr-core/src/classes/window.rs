@@ -307,6 +307,19 @@ pub trait WindowDrawDeviceOps: Sync {
         let clear = self.gpu_clear_color(vm, win, dev);
         crate::render::wgpu_layers::capture_window_views(vm, win, host, ow, oh, &views, clear)
     }
+    /// Start an asynchronous GPU capture whose pixels are collected later by
+    /// PendingReadback::finish. Returning None keeps the synchronous path.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn gpu_capture_start(
+        &self,
+        vm: &mut Vm,
+        win: ObjId,
+        dev: ObjId,
+        host: &std::sync::Arc<crate::render::wgpu_ctx::WgpuHost>,
+    ) -> Option<crate::render::wgpu_ctx::PendingReadback> {
+        let _ = (vm, win, dev, host);
+        None
+    }
 }
 
 fn window_draw_device_registry(

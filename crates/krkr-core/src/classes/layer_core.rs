@@ -2182,6 +2182,51 @@ pub fn try_capture_gpu_frame(vm: &mut Vm) -> Option<(u32, u32, Vec<u8>)> {
     crate::render::wgpu_layers::capture_window_frame(vm, win, &host)
 }
 
+/// Start an asynchronous GPU capture of the active window (core layer tree).
+/// The GPU composes and copies the frame while the CPU continues; collect the
+/// pixels later with finish_pipelined_capture.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn start_pipelined_capture(
+    vm: &mut Vm,
+) -> Option<crate::render::wgpu_ctx::PendingReadback> {
+    let win = active_window_id(vm)?;
+    let dev = vm
+        .native_state::<WindowState>(win)
+        .ok()
+        .and_then(|s| s.draw_device);
+    if let Some(dev) = dev {
+        if let Some(ops) = crate::classes::window::window_draw_device_ops(vm, dev) {
+            let host = crate::render::wgpu_ctx::ensure()?;
+            layers_before_completion(vm, win);
+            return ops.gpu_capture_start(vm, win, dev, &host);
+        }
+    }
+    let host = crate::render::wgpu_ctx::current()?;
+    layers_before_completion(vm, win);
+    crate::render::wgpu_layers::capture_window_frame_start(vm, win, &host)
+}
+
+/// Finish a capture started by start_pipelined_capture and letterbox it into
+/// the host viewport exactly like render_viewport_frame.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn finish_pipelined_capture(
+    vm: &mut Vm,
+    pending: crate::render::wgpu_ctx::PendingReadback,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let host = crate::render::wgpu_ctx::current()?;
+    let (sw, sh, src) = pending.finish(&host)?;
+    let (vw, vh) = viewport_size(vm);
+    let win_w = vw.max(1);
+    let win_h = vh.max(1);
+    let total = (win_w as usize) * (win_h as usize) * 4;
+    if sw == win_w && sh == win_h && src.len() == total {
+        return Some((win_w, win_h, src));
+    }
+    let mut out = vec![0u8; total];
+    crate::render::present_scale_rgba(&mut out, win_w, win_h, &src, sw, sh);
+    Some((win_w, win_h, out))
+}
+
 /// Render the active window at its native content size (no host-canvas
 /// letterboxing). The platform presenter scales this frame into the OS
 /// window like the reference `TVPRenderOnce` active-window sprite path.

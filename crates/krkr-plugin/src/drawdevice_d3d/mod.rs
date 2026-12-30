@@ -1084,6 +1084,16 @@ impl WindowDrawDeviceOps for D3DBackend {
     ) -> Option<(u32, u32, Vec<u8>)> {
         gpu::d3d_gpu_capture(vm, win, dev, host)
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn gpu_capture_start(
+        &self,
+        vm: &mut Vm,
+        win: ObjId,
+        dev: ObjId,
+        host: &std::sync::Arc<krkr_core::render::wgpu_ctx::WgpuHost>,
+    ) -> Option<krkr_core::render::wgpu_ctx::PendingReadback> {
+        gpu::d3d_gpu_capture_start(vm, win, dev, host)
+    }
     #[cfg(target_arch = "wasm32")]
     fn gpu_capture_async<'a>(
         &'a self,

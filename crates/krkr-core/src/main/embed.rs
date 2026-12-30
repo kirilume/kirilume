@@ -587,6 +587,13 @@ pub struct EmbeddedGame {
     /// Frame counter (incremented by `render_rgba`).
     pub frame_count: u64,
     last_frame: Option<(u32, u32, Vec<u8>)>,
+    /// GPU capture in flight started by the previous pipelined render call.
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_capture: Option<crate::render::wgpu_ctx::PendingReadback>,
+    /// Consecutive pipelined calls without a state change (stops the pipeline
+    /// once the scene is idle).
+    #[cfg(not(target_arch = "wasm32"))]
+    pipeline_idle: u8,
 }
 
 impl EmbeddedGame {
@@ -620,6 +627,10 @@ impl EmbeddedGame {
             gc_last_collect: Instant::now(),
             frame_count: 0,
             last_frame: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_capture: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pipeline_idle: 0,
         })
     }
 
@@ -636,6 +647,10 @@ impl EmbeddedGame {
             gc_last_collect: Instant::now(),
             frame_count: 0,
             last_frame: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_capture: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pipeline_idle: 0,
         })
     }
 
@@ -805,6 +820,57 @@ impl EmbeddedGame {
         } else {
             self.last_frame = Some(frame.clone());
         }
+        frame
+    }
+
+    /// Whether a pipelined GPU capture is still in flight.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn has_pending_capture(&self) -> bool {
+        self.pending_capture.is_some()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn has_pending_capture(&self) -> bool {
+        false
+    }
+
+    /// Pipelined variant of render_rgba(true): the frame composed on the GPU
+    /// during the previous call is collected while the current state is
+    /// composed asynchronously for the next call (one frame of latency). The
+    /// GPU readback wait is therefore removed from the critical path.
+    /// dirty = true when the game state changed since the previous call and a
+    /// new capture should be started.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn render_rgba_pipelined(&mut self, dirty: bool) -> (u32, u32, Vec<u8>) {
+        let Some(host) = host_handle(&self.vm) else {
+            return (1, 1, vec![0, 0, 0, 0]);
+        };
+        host.borrow_mut().need_render = false;
+        if let Some(p) = self.pending_capture.take() {
+            if let Some(frame) = layer_core::finish_pipelined_capture(&mut self.vm, p) {
+                if dirty {
+                    self.pipeline_idle = 0;
+                } else {
+                    self.pipeline_idle = self.pipeline_idle.saturating_add(1);
+                }
+                // Keep the pipeline fed while the scene is changing (game
+                // logic runs at 60Hz, so every other frame is a repeat); stop
+                // after a couple of unchanged frames once the scene is idle.
+                if dirty || self.pipeline_idle < 2 {
+                    self.pending_capture = layer_core::start_pipelined_capture(&mut self.vm);
+                }
+                self.frame_count = self.frame_count.saturating_add(1);
+                self.last_frame = None;
+                return frame;
+            }
+        }
+        // No capture in flight (first frame or GPU fallback): render
+        // synchronously and seed the next capture for the next call.
+        self.pipeline_idle = 0;
+        let frame = layer_core::render_viewport_frame(&mut self.vm);
+        self.pending_capture = layer_core::start_pipelined_capture(&mut self.vm);
+        self.frame_count = self.frame_count.saturating_add(1);
+        self.last_frame = None;
         frame
     }
 }

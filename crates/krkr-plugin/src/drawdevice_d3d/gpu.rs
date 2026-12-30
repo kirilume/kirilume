@@ -1814,6 +1814,32 @@ pub(super) fn d3d_gpu_capture(
 }
 
 /// wasm: WebGPU capture (the browser readback is awaited, not blocking).
+/// Start an asynchronous GPU capture: compose into the cached frame texture
+/// and submit the readback copy + map without waiting for the pixels.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn d3d_gpu_capture_start(
+    vm: &mut Vm,
+    win: ObjId,
+    dev: ObjId,
+    host: &std::sync::Arc<WgpuHost>,
+) -> Option<krkr_core::render::wgpu_ctx::PendingReadback> {
+    if !gpu_enabled() {
+        return None;
+    }
+    let (ow, oh) = device_size(vm, dev)?;
+    let gpu_rc = gpu_state_for(vm, dev)?;
+    let frame = {
+        let mut gpu = gpu_rc.borrow_mut();
+        let mut pending = None;
+        compose_gpu_to(
+            vm, win, dev, host, &mut gpu, TargetKey::Out, ow, oh, true, true, false, &mut pending,
+        )
+        .ok()?;
+        gpu.frame.as_ref()?.clone()
+    };
+    krkr_core::render::wgpu_ctx::readback_start(host, &frame)
+}
+
 #[cfg(target_arch = "wasm32")]
 pub(super) async fn d3d_gpu_capture_async(
     vm: &mut Vm,

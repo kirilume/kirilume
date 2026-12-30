@@ -1741,6 +1741,26 @@ pub fn render_window_views(
     Some(frame)
 }
 
+/// Compose the active window on the GPU and start an asynchronous readback.
+/// Returns None when the tree is unsupported (caller falls back to CPU).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn capture_window_frame_start(
+    vm: &Vm,
+    win: ObjId,
+    host: &Arc<WgpuHost>,
+) -> Option<crate::render::wgpu_ctx::PendingReadback> {
+    if !gpu_layers_enabled() {
+        return None;
+    }
+    let (ow, oh) = crate::classes::layer_core::window_canvas_size(vm, win);
+    if ow == 0 || oh == 0 {
+        return None;
+    }
+    let views = default_window_views(vm, win, ow, oh);
+    let frame = render_window_views(vm, win, host, ow, oh, &views, 0xFF000000, false)?;
+    crate::render::wgpu_ctx::readback_start(host, &frame)
+}
+
 /// Render and read back the active window's core layer tree (RGBA, alpha 255).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn capture_window_frame(

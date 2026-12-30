@@ -38,6 +38,9 @@ pub enum EngineCommand {
     Focus(bool),
     ShowMenu,
     Stop,
+    /// Internal: the UI took the last frame, wake the worker so it can render
+    /// the next one without waiting for the poll timeout.
+    Wake,
 }
 
 /// One entry of a menu passed to the UI.
@@ -88,21 +91,29 @@ pub struct Bridge {
     pending: Mutex<Option<PendingUi>>,
     frame: Mutex<Option<(u32, u32, Vec<u8>)>>,
     next_id: AtomicU64,
+    cmd_tx: Sender<EngineCommand>,
 }
 
 impl Bridge {
-    fn new(ctx: egui::Context) -> Self {
+    fn new(ctx: egui::Context, cmd_tx: Sender<EngineCommand>) -> Self {
         Self {
             ctx,
             pending: Mutex::new(None),
             frame: Mutex::new(None),
             next_id: AtomicU64::new(1),
+            cmd_tx,
         }
     }
 
     /// Latest rendered game frame (taken once by the UI).
     pub fn take_frame(&self) -> Option<(u32, u32, Vec<u8>)> {
-        self.frame.lock().unwrap_or_else(|e| e.into_inner()).take()
+        let taken = self.frame.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if taken.is_some() {
+            // Wake the worker immediately so the next frame is rendered
+            // right away instead of after the poll timeout.
+            let _ = self.cmd_tx.send(EngineCommand::Wake);
+        }
+        taken
     }
 
     /// Whether a rendered frame is still waiting for the UI to take it.
@@ -255,9 +266,9 @@ impl EngineSession {
 pub fn spawn(ctx: egui::Context, path: String) -> Result<EngineSession, String> {
     PLUGINS_ONCE.get_or_init(|| krkr_plugin::register_plugins());
     krkr_core::main::host_ui::set_host_ui(Box::new(EngineHostUi));
-    let bridge = Arc::new(Bridge::new(ctx.clone()));
-    *CURRENT_BRIDGE.lock().unwrap_or_else(|e| e.into_inner()) = Some(bridge.clone());
     let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>();
+    let bridge = Arc::new(Bridge::new(ctx.clone(), cmd_tx.clone()));
+    *CURRENT_BRIDGE.lock().unwrap_or_else(|e| e.into_inner()) = Some(bridge.clone());
     let (exit_tx, exit_rx) = mpsc::channel::<Result<(), String>>();
     let bridge_for_worker = bridge.clone();
     let ctx_for_worker = ctx;
@@ -290,6 +301,7 @@ fn apply_command(game: &mut EmbeddedGame, cmd: EngineCommand) {
         EngineCommand::Focus(active) => game.set_active(active),
         EngineCommand::ShowMenu => game.show_window_menu(),
         EngineCommand::Stop => game.request_stop(),
+        EngineCommand::Wake => {}
     }
 }
 
@@ -310,6 +322,7 @@ fn apply_command_vm(vm: &mut Vm, cmd: EngineCommand) {
         EngineCommand::Focus(active) => embed::set_active(vm, active),
         EngineCommand::ShowMenu => embed::show_window_menu(vm),
         EngineCommand::Stop => embed::request_stop(vm),
+        EngineCommand::Wake => {}
     }
 }
 
@@ -370,8 +383,11 @@ fn run_engine(
         // Back-pressure: render only when the UI has consumed the previous
         // frame. This keeps the engine from overwriting unseen frames (and
         // stops rendering entirely while the app is in the background).
-        if (need_render || !rendered_first) && !bridge.has_pending_frame() {
-            let (w, h, pixels) = game.render_rgba(true);
+        // A pipelined capture still in flight must be drained even when the
+        // state stopped changing, so the latest frame reaches the UI.
+        let dirty = need_render || !rendered_first;
+        if (dirty || game.has_pending_capture()) && !bridge.has_pending_frame() {
+            let (w, h, pixels) = game.render_rgba_pipelined(dirty);
             publish_frame(bridge, ctx, w, h, pixels);
             rendered_first = true;
         }
