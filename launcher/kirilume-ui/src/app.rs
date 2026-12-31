@@ -55,10 +55,28 @@ struct RunningGame {
     texture: Option<TextureHandle>,
     /// Canvas uploaded straight into a wgpu texture registered with egui
     /// (skips the per-frame ColorImage allocation + egui texture delta).
+    #[cfg(not(target_arch = "wasm32"))]
     native_tex: Option<(u32, u32, eframe::wgpu::Texture, egui::TextureId)>,
     frame_size: (u32, u32),
     started_at: i64,
 }
+
+impl RunningGame {
+    fn texture_id(&self) -> Option<egui::TextureId> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some((_, _, _, id)) = &self.native_tex {
+                return Some(*id);
+            }
+        }
+        self.texture.as_ref().map(|t| t.id())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type GameRenderState<'a> = Option<&'a eframe::egui_wgpu::RenderState>;
+#[cfg(target_arch = "wasm32")]
+type GameRenderState<'a> = Option<&'a ()>;
 
 struct DetailState {
     game_id: i64,
@@ -221,6 +239,7 @@ impl LauncherApp {
                         title: game.title.clone(),
                         session: es,
                         texture: None,
+                        #[cfg(not(target_arch = "wasm32"))]
                         native_tex: None,
                         frame_size: (640, 480),
                         started_at: now_unix(),
@@ -427,7 +446,13 @@ impl eframe::App for LauncherApp {
         self.poll_android_pick();
         self.selftest_step(&ctx);
         if self.running.is_some() {
+            #[cfg(not(target_arch = "wasm32"))]
             let rs = frame.wgpu_render_state();
+            #[cfg(target_arch = "wasm32")]
+            let rs: GameRenderState<'_> = {
+                let _ = frame;
+                None
+            };
             self.draw_game(ui, rs);
         } else if self.ensure_file_access(&ctx) {
             self.draw_shell(ui);
@@ -1568,7 +1593,9 @@ impl LauncherApp {
         }
     }
 
-    fn draw_game(&mut self, root: &mut egui::Ui, rs: Option<&eframe::egui_wgpu::RenderState>) {
+    fn draw_game(&mut self, root: &mut egui::Ui, rs: GameRenderState<'_>) {
+        #[cfg(target_arch = "wasm32")]
+        let _ = rs;
         let ctx = root.ctx().clone();
         // iOS uses the same touch-first (virtual controls + gestures) path.
         let mobile = cfg!(any(target_os = "android", target_os = "ios"));
@@ -1579,7 +1606,11 @@ impl LauncherApp {
                 // Take a fresh canvas frame from the worker (if any).
                 if let Some(run) = self.running.as_mut() {
                     if let Some((w, h, pixels)) = run.session.bridge.take_frame() {
+                        #[cfg(not(target_arch = "wasm32"))]
                         let mut uploaded = false;
+                        #[cfg(target_arch = "wasm32")]
+                        let uploaded = false;
+                        #[cfg(not(target_arch = "wasm32"))]
                         if let Some(rs) = rs {
                             use eframe::wgpu;
                             let dev = &rs.device;
@@ -1662,13 +1693,7 @@ impl LauncherApp {
                     }
                 }
                 let (tex_id, canvas) = match self.running.as_ref() {
-                    Some(r) => (
-                        r.native_tex
-                            .as_ref()
-                            .map(|(_, _, _, id)| *id)
-                            .or_else(|| r.texture.as_ref().map(|t| t.id())),
-                        r.frame_size,
-                    ),
+                    Some(r) => (r.texture_id(), r.frame_size),
                     None => return,
                 };
                 let (cw, ch) = (canvas.0.max(1) as f32, canvas.1.max(1) as f32);

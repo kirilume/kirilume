@@ -327,6 +327,7 @@ fn wsb_open(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow>
     // Compressed audio is decoded on a background thread: the script call
     // returns immediately (header probe only) and playback starts as soon as
     // the PCM is ready (installed by poll_audio).
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some((sr, ch, total)) =
         crate::media::audio::symphonia_decode::probe_compressed(&bytes, &ext)
     {

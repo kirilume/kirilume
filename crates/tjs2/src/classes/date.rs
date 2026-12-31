@@ -3,8 +3,6 @@
 //! Time is stored as seconds since the Unix epoch. Conversions use a proleptic
 //! Gregorian calendar (UTC); `getTimezoneOffset` reports 0.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use crate::error::TjsThrow;
 use crate::native_class;
 use crate::{ops, ObjId, Value, Vm};
@@ -18,10 +16,7 @@ pub(crate) struct DateState {
 impl crate::NativeState for DateState {}
 
 fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    (crate::clock::now_ms() / 1000.0) as i64
 }
 
 /// Days since 1970-01-01 for a civil date (`m` is 1..=12).

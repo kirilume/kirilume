@@ -1228,7 +1228,7 @@ pub fn render_root_layer_frame(
     }
     let sx = ow as f32 / pw as f32;
     let sy = oh as f32 / ph as f32;
-    let t0 = std::time::Instant::now();
+    let t0 = crate::util::Instant::now();
     let mut st_guard = layers_state().lock().unwrap_or_else(|e| e.into_inner());
     let st = &mut *st_guard;
     let host_key = host as *const WgpuHost as usize;
@@ -1240,7 +1240,7 @@ pub fn render_root_layer_frame(
     }
     st.frame_no = st.frame_no.wrapping_add(1);
     let _prof_on = std::env::var_os("KRKR_RS_DEBUG_GPU_LAYERS").is_some();
-    let mut _t = std::time::Instant::now();
+    let mut _t = crate::util::Instant::now();
     let refresh_draws = match st.root_draws.get(&root) {
         Some((last, cached)) => {
             st.frame_no.wrapping_sub(*last) >= 4
@@ -1269,7 +1269,7 @@ pub fn render_root_layer_frame(
             return None;
         }
         let cur = st.frame_no;
-        if _prof_on { WL_PROF_COLLECT.fetch_add(_t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); _t = std::time::Instant::now(); }
+        if _prof_on { WL_PROF_COLLECT.fetch_add(_t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); _t = crate::util::Instant::now(); }
         st.root_draws.insert(root, (cur, d.clone()));
         d
     } else {
@@ -1298,7 +1298,7 @@ pub fn render_root_layer_frame(
     };
     // Skip re-rendering when the layer tree draw list and layer versions are
     // unchanged since the last frame (static UI pages).
-    if _prof_on { _t = std::time::Instant::now(); }
+    if _prof_on { _t = crate::util::Instant::now(); }
     let sig: u64 = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1327,12 +1327,12 @@ pub fn render_root_layer_frame(
             return Some(frame);
         }
     }
-    if _prof_on { _t = std::time::Instant::now(); WL_PROF_RERENDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    if _prof_on { _t = crate::util::Instant::now(); WL_PROF_RERENDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
     let frame_no = st.frame_no;
-    let t1 = std::time::Instant::now();
+    let t1 = crate::util::Instant::now();
     let draw_bgs = ensure_draw_bind_groups(vm, host, st, &draws, frame_no);
     let t_bind = t1.elapsed();
-    if _prof_on { WL_PROF_BIND.fetch_add(t_bind.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); _t = std::time::Instant::now(); }
+    if _prof_on { WL_PROF_BIND.fetch_add(t_bind.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); _t = crate::util::Instant::now(); }
     let device = host.device();
     let queue = host.queue();
     let (pipeline, pipeline_add) = {
@@ -1478,7 +1478,7 @@ pub fn render_window_views(
         return None;
     }
     prune_published_layers(vm);
-    let t_start = std::time::Instant::now();
+    let t_start = crate::util::Instant::now();
     let clear = gpu_clear_color(clear_color);
     let overlays = collect_overlay_draws(vm, win, ow, oh);
     let mut draws: Vec<LayerDraw> = Vec::new();
@@ -1536,7 +1536,7 @@ pub fn render_window_views(
     };
 
     let t_collect = t_start.elapsed();
-    let t_bg0 = std::time::Instant::now();
+    let t_bg0 = crate::util::Instant::now();
     // Ensure texture cache entries for each draw.
     let draw_bgs = ensure_draw_bind_groups(vm, host, st, &draws, frame_no);
     let t_bg = t_bg0.elapsed();

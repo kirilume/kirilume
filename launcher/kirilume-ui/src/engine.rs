@@ -387,7 +387,10 @@ fn run_engine(
         // state stopped changing, so the latest frame reaches the UI.
         let dirty = need_render || !rendered_first;
         if (dirty || game.has_pending_capture()) && !bridge.has_pending_frame() {
+            #[cfg(not(target_arch = "wasm32"))]
             let (w, h, pixels) = game.render_rgba_pipelined(dirty);
+            #[cfg(target_arch = "wasm32")]
+            let (w, h, pixels) = game.render_rgba(dirty);
             publish_frame(bridge, ctx, w, h, pixels);
             rendered_first = true;
         }

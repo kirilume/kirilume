@@ -4,7 +4,6 @@
 //! members called with the class object as `this`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::array::{new_array_object, ArrayState};
 use crate::error::TjsThrow;
@@ -22,10 +21,7 @@ fn arg_real(args: &[Value], i: usize) -> f64 {
 
 fn next_rand() -> f64 {
     static STATE: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+    let nanos = (crate::clock::now_ms() * 1_000_000.0) as u64;
     let mut x = STATE.load(Ordering::Relaxed);
     if x == 0 {
         x = nanos | 1;
@@ -181,12 +177,7 @@ pub(crate) struct RandomGeneratorState {
 impl crate::NativeState for RandomGeneratorState {}
 
 fn rg_seed_from_time() -> u32 {
-    (SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x9E37_79B9_7F4A_7C15)
-        & 0xffff_ffff) as u32
-        ^ 0x9E37_79B9
+    ((crate::clock::now_ms() * 1_000_000.0) as u64 & 0xffff_ffff) as u32 ^ 0x9E37_79B9
 }
 
 impl RandomGeneratorState {

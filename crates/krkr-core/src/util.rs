@@ -24,6 +24,11 @@ impl Instant {
         let ms = (krkr_vfs::opfs::js_now_ms() - self.0).max(0.0);
         Duration::from_secs_f64(ms / 1000.0)
     }
+
+    pub fn duration_since(&self, earlier: Instant) -> Duration {
+        let ms = (self.0 - earlier.0).max(0.0);
+        Duration::from_secs_f64(ms / 1000.0)
+    }
 }
 
 #[cfg(target_arch = "wasm32")]

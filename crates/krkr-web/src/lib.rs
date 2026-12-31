@@ -72,6 +72,9 @@ mod host {
     /// Boot the game on OPFS (`/game`). Returns 0 on success.
     #[wasm_bindgen]
     pub fn kirilume_web_boot() -> i32 {
+        std::panic::set_hook(Box::new(|info| {
+            krkr_core::util::log_line(&format!("kirilume-web: PANIC: {info}"));
+        }));
         krkr_plugin::register_plugins();
         let vfs: Arc<dyn Vfs> =
             Arc::new(CachedVfs::new(Arc::new(OpfsVfs::new()), 16 * 1024 * 1024));

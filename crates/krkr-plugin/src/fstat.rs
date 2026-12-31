@@ -957,10 +957,7 @@ fn st_get_temporary_name(vm: &mut Vm, _this: ObjId, _args: &[Value]) -> Result<V
         .map(|h| h.borrow().storage.base_dir_str.clone())
         .unwrap_or_default();
     let n = NUM.fetch_add(1, Ordering::Relaxed);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
+    let now = krkr_core::util::unix_now().as_nanos() as u64;
     let x = now ^ (n.wrapping_mul(0x9e37_79b9_7f4a_7c15));
     let random = format!("{:012x}", x & 0xffff_ffff_ffff);
     let name = format!("krkr_{}_{}_{}", random, n, std::process::id());

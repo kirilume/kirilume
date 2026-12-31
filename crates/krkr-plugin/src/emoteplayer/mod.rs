@@ -617,7 +617,7 @@ struct PlayerState {
     pose_cache_size: (usize, usize),
     pose_cache_motion: Option<(u64, usize)>,
     pose_cache_hit: Option<D3DPlayerHit>,
-    pose_cache_time: Option<std::time::Instant>,
+    pose_cache_time: Option<krkr_core::util::Instant>,
     pose_cache_vars: u64,
 }
 
@@ -3618,7 +3618,7 @@ pub(crate) fn d3d_emote_prepare(
     } else {
         st.engine.variables_signature()
     };
-    let now = std::time::Instant::now();
+    let now = krkr_core::util::Instant::now();
     let approx_eq = |a: &Matrix4, b: &Matrix4| {
         a.m.iter()
             .zip(b.m.iter())

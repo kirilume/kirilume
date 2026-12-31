@@ -71,7 +71,9 @@ fn ogg_total_frames(bytes: &[u8]) -> Option<u64> {
 }
 
 /// Header-only probe for compressed formats: returns (sample_rate, channels,
-/// total_frames) without decoding the audio stream.
+/// total_frames) without decoding the audio stream. Only used by the native
+/// background-decode path in WaveSoundBuffer.open (wasm decodes synchronously).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn probe_compressed(bytes: &[u8], extension: &str) -> Option<(u32, usize, u64)> {
     let ext = extension.trim_start_matches('.').to_ascii_lowercase();
     if ext.is_empty() || ext == "wav" || ext == "pcm" {

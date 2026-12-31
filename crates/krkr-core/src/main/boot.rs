@@ -105,6 +105,10 @@ pub(crate) fn boot_vm_with_vfs(
     pre_startup: Option<&mut dyn FnMut(&mut Vm)>,
     vfs: Option<Arc<dyn Vfs>>,
 ) -> Result<(Vm, HostHandle), String> {
+    // wasm32 has no std clock: feed the TJS2 Date/Math builtins from the JS
+    // host (Date.now via util::unix_now).
+    #[cfg(target_arch = "wasm32")]
+    tjs2::set_clock_ms(|| crate::util::unix_now().as_secs_f64() * 1000.0);
     let storage = match vfs {
         Some(v) => StorageManager::open_with(data_path, v)?,
         None => StorageManager::open(data_path)?,

@@ -23,10 +23,13 @@
 //!   value only binds `this` (`ObjThis`), matching TJS2's closure model.
 
 mod classes;
+mod clock;
 mod core;
 mod frontend;
 
 pub use classes::builtins;
+#[cfg(target_arch = "wasm32")]
+pub use clock::set_clock_ms;
 use classes::{array, date, dictionary, exception, math, regex, regexp};
 pub use core::{arena, bytecode, error, native, object, ops, value};
 use core::{binserde, format, fxhash, octpack};
