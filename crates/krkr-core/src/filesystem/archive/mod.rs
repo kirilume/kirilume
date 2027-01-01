@@ -32,6 +32,38 @@ pub fn is_xp3(bytes: &[u8]) -> bool {
     bytes.len() >= XP3_MAGIC.len() && &bytes[..XP3_MAGIC.len()] == XP3_MAGIC
 }
 
+/// Locate the XP3 archive inside `source`, mirroring `TVPGetXP3ArchiveOffset`:
+/// a plain archive starts with the 11-byte mark, while a Win32 executable/DLL
+/// ("MZ" header) may carry an XP3 archive appended to it (the mark is searched
+/// at 16-byte aligned offsets starting at 16, as used by e.g. `xp3enc.dll`).
+pub fn find_xp3_offset(source: &dyn ReadAt) -> Option<u64> {
+    let head = source.read_range(0, XP3_MAGIC.len()).ok()?;
+    if is_xp3(&head) {
+        return Some(0);
+    }
+    if head.len() >= 2 && &head[..2] == b"MZ" {
+        const CHUNK: usize = 256 * 1024;
+        let total = source.len();
+        let mut offset: u64 = 16;
+        while offset < total {
+            let want = CHUNK.min((total - offset) as usize);
+            let buf = source.read_range(offset, want).ok()?;
+            let mut p = 0usize;
+            while p + XP3_MAGIC.len() <= buf.len() {
+                if &buf[p..p + XP3_MAGIC.len()] == XP3_MAGIC {
+                    return Some(offset + p as u64);
+                }
+                p += 16;
+            }
+            if buf.len() < CHUNK {
+                break;
+            }
+            offset += CHUNK as u64;
+        }
+    }
+    None
+}
+
 /// Inflate a zlib stream (used by XP3 compressed segments and PNG/GZ data).
 pub fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
     inflate_zlib_with_capacity(data, 0)
@@ -264,10 +296,10 @@ fn find_chunk(data: &[u8], name: &[u8; 4], pos: &mut usize) -> Option<(usize, us
 
 impl Xp3Archive {
     pub fn open(data: Vec<u8>) -> Result<Self, String> {
-        if !is_xp3(&data) {
-            return Err("not an XP3 archive (bad magic)".to_string());
-        }
-        Self::parse(Arc::new(MemoryReadAt::new(data)))
+        let source: Arc<dyn ReadAt> = Arc::new(MemoryReadAt::new(data));
+        let base =
+            find_xp3_offset(source.as_ref()).ok_or_else(|| "not an XP3 archive (bad magic)".to_string())?;
+        Self::parse(source, base)
     }
 
     /// Open an archive file backed by on-demand reads (no full-file copy in
@@ -281,25 +313,22 @@ impl Xp3Archive {
     /// Open an archive from any random-access source (file, block cache,
     /// in-memory buffer, or a future web backend).
     pub fn open_source(source: Arc<dyn ReadAt>) -> Result<Self, String> {
-        let magic = source
-            .read_range(0, XP3_MAGIC.len())
-            .map_err(|_| "not an XP3 archive (too short)".to_string())?;
-        if !is_xp3(&magic) {
-            return Err("not an XP3 archive (bad magic)".to_string());
-        }
-        Self::parse(source)
+        let base = find_xp3_offset(source.as_ref())
+            .ok_or_else(|| "not an XP3 archive (bad magic)".to_string())?;
+        Self::parse(source, base)
     }
 
-    fn parse(source: Arc<dyn ReadAt>) -> Result<Self, String> {
+    fn parse(source: Arc<dyn ReadAt>, file_base: u64) -> Result<Self, String> {
         let mut entries = Vec::new();
-        let mut stream_pos = 11u64;
+        let mut stream_pos = file_base + 11;
         loop {
             let ofs_bytes = source
                 .read_range(stream_pos, 8)
                 .map_err(|_| "truncated XP3 index offset".to_string())?;
-            let index_ofs = read_u64(&ofs_bytes, 0)
-                .ok_or_else(|| "truncated XP3 index offset".to_string())?
-                as u64;
+            let index_ofs = file_base
+                + read_u64(&ofs_bytes, 0)
+                    .ok_or_else(|| "truncated XP3 index offset".to_string())?
+                    as u64;
             let flag = source
                 .read_range(index_ofs, 1)
                 .map_err(|_| "XP3 index offset out of range".to_string())?[0];
@@ -380,19 +409,24 @@ impl Xp3Archive {
                 };
                 let mut segments = Vec::new();
                 for i in 0..ssize / 28 {
-                    let base = sstart + i * 28;
-                    let flags = read_u32(fdata, base).unwrap_or(0);
+                    let off = sstart + i * 28;
+                    let flags = read_u32(fdata, off).unwrap_or(0);
                     let compressed = match flags & 0x07 {
                         0 => false,
                         1 => true,
                         other => return Err(format!("unknown XP3 segment compression {}", other)),
                     };
-                    let start = read_u64(fdata, base + 4)
+                    // Segment starts are relative to the archive start (the
+                    // XP3 mark), which is not 0 inside an MZ-embedded archive.
+                    let seg_start = read_u64(fdata, off + 4)
                         .ok_or_else(|| "truncated XP3 segment".to_string())?
-                        as usize;
-                    let seg_org = read_u64(fdata, base + 12)
+                        .checked_add(file_base)
+                        .ok_or_else(|| "XP3 segment offset overflow".to_string())?;
+                    let start = usize::try_from(seg_start)
+                        .map_err(|_| "XP3 segment offset too large".to_string())?;
+                    let seg_org = read_u64(fdata, off + 12)
                         .ok_or_else(|| "truncated XP3 segment".to_string())?;
-                    let seg_arc = read_u64(fdata, base + 20)
+                    let seg_arc = read_u64(fdata, off + 20)
                         .ok_or_else(|| "truncated XP3 segment".to_string())?;
                     segments.push(Xp3Segment {
                         compressed,
@@ -669,9 +703,9 @@ mod tests {
         v
     }
 
-    #[test]
-    fn parse_raw_index_and_read_segments() {
-        // Build a minimal XP3 with one raw file.
+    /// Minimal XP3 with one raw entry ("test.txt" -> "hello world"), with
+    /// all offsets relative to the archive start.
+    fn minimal_xp3() -> Vec<u8> {
         let content = b"hello world";
         let file_data_off = 11 + 8; // after magic + index offset
         // info: flags, org, arc, name_len, UTF-16LE name
@@ -704,10 +738,29 @@ mod tests {
         xp3.push(0u8);
         xp3.extend_from_slice(&(index.len() as u64).to_le_bytes());
         xp3.extend_from_slice(&index);
+        xp3
+    }
 
-        let ar = Xp3Archive::open(xp3).unwrap();
+    #[test]
+    fn parse_raw_index_and_read_segments() {
+        let ar = Xp3Archive::open(minimal_xp3()).unwrap();
         assert!(ar.exists("test.txt"));
         assert!(!ar.exists("missing"));
+        assert_eq!(ar.read("test.txt").unwrap(), b"hello world");
+    }
+
+    #[test]
+    fn parse_mz_embedded_archive() {
+        // A Win32 image ("MZ") with an XP3 archive appended at a 16-byte
+        // aligned offset (xp3enc.dll style): index and segment offsets are
+        // relative to the XP3 mark.
+        let mut wrapped = vec![0u8; 32];
+        wrapped[0] = b'M';
+        wrapped[1] = b'Z';
+        wrapped[16] = 0x90;
+        wrapped.extend_from_slice(&minimal_xp3());
+        let ar = Xp3Archive::open(wrapped).unwrap();
+        assert!(ar.exists("test.txt"));
         assert_eq!(ar.read("test.txt").unwrap(), b"hello world");
     }
 }

@@ -683,8 +683,33 @@ impl Vm {
                     let sup = dispatch_try!('interp, frame
                         .super_class
                         .ok_or_else(|| TjsThrow::error("cannot use 'super' outside a class")));
+                    // `super.name` resolves from the base class but runs
+                    // getters/property objects with the current instance as
+                    // `this` (mirrors reference super member access).
                     let v = match dispatch_try!('interp, self.resolve_member(sup, &name)) {
-                        Some(hit) => dispatch_try!('interp, self.member_get(sup, hit)),
+                        Some(hit) => match &hit.slot {
+                            PropSlot::Accessor { get, .. } => {
+                                dispatch_try!('interp, self.call_getter(this_id, *get))
+                            }
+                            PropSlot::Data(v) => {
+                                if let Some((pctx, pthis)) =
+                                    legacy::legacy_property_getter_info(self, v)
+                                {
+                                    let sel = pthis.unwrap_or(this_id);
+                                    dispatch_try!('interp, legacy::call_legacy_property_get(self, &pctx, sel))
+                                } else if let Value::Object(pid) = v {
+                                    if self.is_property_object(*pid) {
+                                        let sel = self.property_object_this(*pid).unwrap_or(this_id);
+                                        dispatch_try!('interp, self.property_object_get(*pid, sel))
+                                    } else {
+                                        v.clone()
+                                    }
+                                } else {
+                                    v.clone()
+                                }
+                            }
+                            _ => dispatch_try!('interp, self.member_get(sup, hit)),
+                        },
                         None => dispatch_try!('interp, self.get_prop_value(&Value::Object(this_id), &name)),
                     };
                     *regs.get_mut(ins.a as usize) = v;
@@ -698,16 +723,36 @@ impl Vm {
                     let sup = dispatch_try!('interp, frame
                         .super_class
                         .ok_or_else(|| TjsThrow::error("cannot use 'super' outside a class")));
-                    let mut setter = None;
+                    // `super.name = v` must write through the base class's
+                    // member (accessor / legacy property / property object)
+                    // instead of re-entering the derived class override.
+                    let mut handled = false;
                     if let Some(hit) = dispatch_try!('interp, self.resolve_member(sup, &name)) {
-                        if let PropSlot::Accessor { set, .. } = hit.slot {
-                            setter = Some(set);
+                        match hit.slot {
+                            PropSlot::Accessor { set, .. } => {
+                                dispatch_try!('interp, self.call_setter(this_id, set, val.clone(), &name));
+                                handled = true;
+                            }
+                            PropSlot::Data(v) => {
+                                if let Some((pctx, pthis)) =
+                                    legacy::legacy_property_getter_info(self, &v)
+                                {
+                                    let sel = pthis.unwrap_or(this_id);
+                                    dispatch_try!('interp, legacy::call_legacy_property_set(self, &pctx, sel, val.clone()));
+                                    handled = true;
+                                } else if let Value::Object(pid) = &v {
+                                    if self.is_property_object(*pid) {
+                                        let sel = self.property_object_this(*pid).unwrap_or(this_id);
+                                        dispatch_try!('interp, self.property_object_set(*pid, sel, val.clone()));
+                                        handled = true;
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    if let Some(set) = setter {
-                        dispatch_try!('interp, self.call_setter(this_id, set, val.clone(), &name));
-                    } else {
-                        dispatch_try!('interp, self.set_on_object(this_id, &name, val.clone()));
+                    if !handled {
+                        dispatch_try!('interp, self.set_prop_ignore(&Value::Object(this_id), &name, val.clone()));
                     }
                     *regs.get_mut(ins.a as usize) = val;
                     pc += 1;
@@ -1217,7 +1262,21 @@ impl Vm {
                         let id = self.alloc_obj(ScriptObject::closure(fo));
                         set = Some(AccessorSetter::Script(id));
                     }
-                    let this_id = this_obj.unwrap_or(self.globals);
+                    // A self-bound `this` (e.g. `Layer.font` / `incontextof font`
+                    // in PreRenderFontEx) stands for the underlying object; the
+                    // property must be installed on (and run with) that object,
+                    // not on the temporary self-bound wrapper.
+                    let this_id = self.deref_self_bound(this_obj.unwrap_or(self.globals));
+                    // Reference `property` declaration: the property context
+                    // object carries no bound ObjThis; its getter/setter run
+                    // with the receiver's objthis (TJSDefaultPropGet/Set).
+                    // Binding it to the defining object breaks property
+                    // objects that are later moved to another object (e.g.
+                    // eval'd hook injection wrapping another object's prop).
+                    // Property declarations capture the defining `this` as the
+                    // property's ObjThis (reference TJSDefineProperty): getters
+                    // run free identifiers (e.g. KAGEX `canContinue` getter
+                    // calling `hasSuspendSaveData`) with that context.
                     let prop = self.new_property_object(get, set, Some(this_id));
                     if let Some(o) = self.arena.get_mut(this_id) {
                         o.props.insert(

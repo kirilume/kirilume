@@ -37,8 +37,10 @@ impl Vm {
     /// Construct a new instance / call a constructor value (public wrapper for plugins).
     pub fn new_value(&mut self, callee: Value, args: Vec<Value>) -> Result<Value, TjsThrow> {
         let id = match callee {
-            Value::Object(id) => id,
-            _ => return Err(TjsThrow::error("not a constructor")),
+            Value::Object(id) => self.deref_self_bound(id),
+            _ => {
+                return Err(TjsThrow::error("not a constructor"));
+            }
         };
         enum Target {
             Closure(FunctionObject),

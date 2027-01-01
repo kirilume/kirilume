@@ -172,6 +172,25 @@ impl EngineDetector for KrkrDetector {
         if dir.join("startup.tjs").is_file() {
             return Some(dir.to_path_buf());
         }
+        // Archives not named *.xp3: a Win32 image ("MZ") with an appended XP3
+        // archive can be the game data itself (e.g. `xp3enc.dll`); accept the
+        // first file that actually boots (contains startup.tjs).
+        let mut others: Vec<PathBuf> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_file() && !has_ext_ci(&p, "xp3") {
+                    others.push(p);
+                }
+            }
+        }
+        others.sort();
+        if let Some(found) = others
+            .iter()
+            .find(|p| super::xp3::xp3_contains_entry(p, "startup.tjs"))
+        {
+            return Some(found.clone());
+        }
         archives
             .iter()
             .find(|a| !is_patch_archive(a))
@@ -180,10 +199,10 @@ impl EngineDetector for KrkrDetector {
     }
 
     fn probe_file(&self, file: &Path) -> Option<PathBuf> {
-        // Standalone archives: any *.xp3 that can actually boot (contains
-        // startup.tjs); patch overlays and resource archives are rejected.
-        if has_ext_ci(file, "xp3")
-            && is_xp3_file(file)
+        // Standalone archives: any file that can actually boot (contains
+        // startup.tjs), regardless of extension (e.g. xp3enc.dll); patch
+        // overlays and resource archives are rejected.
+        if is_xp3_file(file)
             && !is_patch_archive(file)
             && super::xp3::xp3_contains_entry(file, "startup.tjs")
         {
@@ -194,14 +213,11 @@ impl EngineDetector for KrkrDetector {
     }
 }
 
-/// True when `path` starts with the XP3 signature.
+/// True when `path` is an XP3 archive: either it starts with the XP3
+/// signature, or it is a Win32 image ("MZ") with an XP3 archive appended
+/// (searched at 16-byte aligned offsets, e.g. `xp3enc.dll`).
 pub fn is_xp3_file(path: &Path) -> bool {
-    use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut magic = [0u8; 11];
-    file.read_exact(&mut magic).is_ok() && &magic == XP3_MAGIC
+    super::xp3::xp3_archive_offset(path).is_some()
 }
 
 fn is_data_xp3(path: &Path) -> bool {

@@ -250,19 +250,26 @@ impl<'a> Lexer<'a> {
                     let start_line = self.line;
                     self.bump();
                     self.bump();
-                    loop {
-                        match self.bump() {
-                            Some('*') if self.peek() == Some('/') => {
-                                self.bump();
-                                break;
-                            }
-                            Some(_) => {}
+                    // Reference TJS2 allows nested block comments (e.g. the
+                    // `/*+++` ... nested `/*+++ ... +++*/` ... `+++*/` pattern
+                    // used by some scripts).
+                    let mut depth = 1usize;
+                    while depth > 0 {
+                        let c = match self.bump() {
+                            Some(c) => c,
                             None => {
                                 return Err(CompileError::new(
                                     start_line,
                                     "unterminated block comment",
                                 ))
                             }
+                        };
+                        if c == '/' && self.peek() == Some('*') {
+                            self.bump();
+                            depth += 1;
+                        } else if c == '*' && self.peek() == Some('/') {
+                            self.bump();
+                            depth -= 1;
                         }
                     }
                 }
@@ -295,19 +302,23 @@ impl<'a> Lexer<'a> {
                     Some('/') if self.peek_at(1) == Some('*') => {
                         self.bump();
                         self.bump();
-                        loop {
-                            match self.bump() {
-                                Some('*') if self.peek() == Some('/') => {
-                                    self.bump();
-                                    break;
-                                }
-                                Some(_) => {}
+                        let mut depth = 1usize;
+                        while depth > 0 {
+                            let c = match self.bump() {
+                                Some(c) => c,
                                 None => {
                                     return Err(CompileError::new(
                                         start_line,
                                         "unterminated octet literal",
                                     ))
                                 }
+                            };
+                            if c == '/' && self.peek() == Some('*') {
+                                self.bump();
+                                depth += 1;
+                            } else if c == '*' && self.peek() == Some('/') {
+                                self.bump();
+                                depth -= 1;
                             }
                         }
                     }
@@ -351,6 +362,28 @@ impl<'a> Lexer<'a> {
 
     fn lex_number(&mut self) -> Result<(), CompileError> {
         let start = self.pos;
+        if self.peek() == Some('0') && matches!(self.peek_at(1), Some('b') | Some('B')) {
+            // Binary integer literal (`0b1010`, supported by reference TJS2).
+            self.bump();
+            self.bump();
+            let mut v: i64 = 0;
+            let mut any = false;
+            while let Some(c) = self.peek() {
+                match c {
+                    '0' | '1' => {
+                        any = true;
+                        v = v.wrapping_mul(2).wrapping_add((c as u8 - b'0') as i64);
+                        self.bump();
+                    }
+                    _ => break,
+                }
+            }
+            if !any {
+                return Err(self.err("invalid binary literal"));
+            }
+            self.push(Tok::Int(v));
+            return Ok(());
+        }
         if self.peek() == Some('0') && matches!(self.peek_at(1), Some('x') | Some('X')) {
             self.bump();
             self.bump();

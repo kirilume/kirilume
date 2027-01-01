@@ -4,3 +4,4 @@ Cargo.lock
 # Local FFmpeg runtime library dropped for build.rs / runtime loading
 /ffmpeg.dll
 /vendor/ffmpeg/
+.autotest/

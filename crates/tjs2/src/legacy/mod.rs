@@ -988,7 +988,7 @@ enum LegacySetResult {
     Missing,
 }
 
-fn legacy_ctx_rc(vm: &Vm, id: ObjId) -> Option<Rc<LegacyContext>> {
+pub(crate) fn legacy_ctx_rc(vm: &Vm, id: ObjId) -> Option<Rc<LegacyContext>> {
     match vm.arena.get(id).map(|o| &o.data) {
         Some(ObjectData::Closure(fo)) => match &fo.code {
             FunctionCode::Legacy(ctx) => Some(ctx.clone()),
@@ -1019,6 +1019,7 @@ pub(crate) fn closure_bound_this(vm: &Vm, v: &Value) -> Option<ObjId> {
         Some(ObjectData::Closure(fo)) => fo.this_obj,
         Some(ObjectData::Class(cd)) => cd.this_obj,
         Some(ObjectData::Native(_)) => vm.property_object_this(*id),
+        Some(ObjectData::SelfBound(t)) => Some(*t),
         _ => None,
     }
 }
@@ -1108,7 +1109,8 @@ fn get_prop_from_object(
             match &hit.slot {
                 PropSlot::Data(v) => return Ok(Some(v.clone())),
                 PropSlot::Accessor { get, set, .. } => {
-                    let v = vm.accessor_raw_value(id, *get, *set);
+                    let raw_id = vm.self_bound_target(id).unwrap_or(id);
+                    let v = vm.accessor_raw_value(raw_id, *get, *set);
                     return Ok(Some(v));
                 }
                 _ => {
@@ -1178,6 +1180,7 @@ fn get_prop_opt_ex(
     caller_this: ObjId,
     must_exist: bool,
 ) -> Result<Option<Value>, TjsThrow> {
+
     // Fast path: own scalar data member on an ordinary valid object. Scalar
     // data never needs this-binding or property-object handling, so skip the
     // receiver classification and a second arena lookup.
@@ -1263,7 +1266,36 @@ fn get_prop_opt_ex(
                 }
                 return Ok(None);
             }
-            get_prop_from_object(vm, id, name, ignoreprop, selected_this, caller_this, must_exist)
+            match get_prop_from_object(
+                vm,
+                id,
+                name,
+                ignoreprop,
+                selected_this,
+                caller_this,
+                must_exist,
+            ) {
+                Ok(v) => Ok(v),
+                // A legacy property getter evaluated via `eval` (e.g. KAGEX's
+                // `property canContinue { getter { return hasSuspendSaveData(); } }`)
+                // runs with the injected object as `this`, so bare identifier
+                // calls must still fall back to globals like the this-proxy
+                // path above.
+                other => {
+                    if caller_this != vm.globals {
+                        let g = vm.globals;
+                        if let Ok(Some(v)) = get_prop_from_object(vm, g, name, ignoreprop, g, g, false) {
+                            return Ok(Some(v));
+                        }
+                    }
+                    if caller_this != id {
+                        if let Ok(Some(v)) = get_prop_from_object(vm, caller_this, name, ignoreprop, caller_this, id, false) {
+                            return Ok(Some(v));
+                        }
+                    }
+                    other
+                }
+            }
         }
         Value::Void | Value::Integer(_) | Value::Real(_) => {
             Err(convert_error(receiver, "Object"))
@@ -1293,6 +1325,24 @@ fn set_prop_core(
     ignoreprop: bool,
     caller_this: ObjId,
 ) -> Result<LegacySetResult, TjsThrow> {
+    let val = vm.self_bind_value(val, caller_this);
+    // `Layer.font` returns a self-bound wrapper with its own identity; writes
+    // (including SPIS property-object installation from `objectHookInjection`)
+    // must land on the underlying Font object, not on the temporary wrapper.
+    let target_owned;
+    let mut target_was_self_bound = false;
+    let target = match target {
+        Value::Object(id) => match vm.self_bound_target(*id) {
+            Some(t) => {
+                target_was_self_bound = true;
+                target_owned = Value::Object(t);
+                &target_owned
+            }
+            None => target,
+        },
+        _ => target,
+    };
+
     // Fast path: overwrite an existing own scalar data member in place on an
     // ordinary valid object. Mirrors the generic fast path below without the
     // receiver classification, canonical resolution and repeated arena gets.
@@ -1389,6 +1439,17 @@ fn set_prop_core(
             }
 
             if ignoreprop {
+                // Installing a property object onto another object (reference
+                // `objectHookInjection`: `target[prop] = &srcProp` with SPIS).
+                // For a self-bound receiver (`Layer.font`), store it unbound
+                // (reference property context ObjThis=NULL), so later accesses
+                // through the self-bound reference supply the Font as this.
+                let val = match &val {
+                    Value::Object(pid) if target_was_self_bound && vm.is_property_object(*pid) => {
+                        vm.bind_property_this(*pid, None)
+                    }
+                    _ => val,
+                };
                 if let Some(o) = vm.arena.get_mut(host) {
                     if let Some(slot) = o.props.get_mut(name) {
                         *slot = PropSlot::Data(val);
@@ -1661,6 +1722,7 @@ fn set_index_core(
     ignoreprop: bool,
     caller_this: ObjId,
 ) -> Result<LegacySetResult, TjsThrow> {
+    let val = vm.self_bind_value(val, caller_this);
     match target {
         Value::String(_) => {
             let name = ops::to_string(idx);
@@ -1911,7 +1973,7 @@ fn apply_out_writes_to_slots(
     Ok(())
 }
 
-fn trace_method_enabled(name: &str) -> bool {
+pub(crate) fn trace_method_enabled(name: &str) -> bool {
     use std::sync::OnceLock;
     static ENABLED: OnceLock<bool> = OnceLock::new();
     if !*ENABLED.get_or_init(|| {
@@ -1940,6 +2002,18 @@ fn call_member_explicit(
     explicit_this: ObjId,
     default_this_override: Option<ObjId>,
 ) -> Result<(Value, Vec<(usize, Value)>), TjsThrow> {
+    // A self-bound reference (e.g. `Layer.font`) stands for its target object.
+    let receiver_deref;
+    let receiver = match receiver {
+        Value::Object(id) => match vm.self_bound_target(*id) {
+            Some(t) => {
+                receiver_deref = Value::Object(t);
+                &receiver_deref
+            }
+            None => receiver,
+        },
+        _ => receiver,
+    };
     if trace_method_enabled(name) {
         let mut info = String::new();
         if let Value::Object(id) = receiver {
@@ -3278,7 +3352,14 @@ impl<'a> LegacyRun<'a> {
                     let res_reg = w1;
                     let obj_reg = w2;
                     let name_operand = w3;
-                    let receiver = self.regs.get(obj_reg)?;
+                    let receiver_raw = self.regs.get(obj_reg)?;
+                    let receiver = match &receiver_raw {
+                        Value::Object(id) => match self.vm.self_bound_target(*id) {
+                            Some(t) => Value::Object(t),
+                            None => receiver_raw,
+                        },
+                        _ => receiver_raw,
+                    };
                     let owned_name: String;
                     let name: &str = if op == 100 {
                         ctx_data_str(&ctx_local, name_operand)?
@@ -3382,14 +3463,58 @@ impl<'a> LegacyRun<'a> {
                         }
                     }
                     let (args, slots, consumed) = self.collect_call_args(code, pc + 4)?;
-                    let (r, writes) = call_member_explicit(
+                    let (r, writes) = match call_member_explicit(
                         self.vm,
                         &receiver,
                         &name,
                         args,
                         explicit_this,
                         None,
-                    )?;
+                    ) {
+                        Ok(v) => v,
+                        Err(e) if e.message().contains("does not exist") => {
+                            // Free identifiers inside functions created in a
+                            // legacy context (e.g. eval'd property getters)
+                            // resolve through the defining context chain of
+                            // this closure: retry on the `this` recorded for
+                            // the parent context. `args` was moved into the
+                            // failed call above; rebuild it only on this cold
+                            // error path.
+                            let (args, _, _) = self.collect_call_args(code, pc + 4)?;
+                            let mut found: Option<(Value, Vec<(usize, Value)>)> = None;
+                            let mut p = ctx_local.parent;
+                            let mut depth = 0usize;
+                            while let Some(pid) = p {
+                                depth += 1;
+                                if depth > 32 {
+                                    break;
+                                }
+                                let Some(pctx) = legacy_ctx_rc(self.vm, pid) else {
+                                    break;
+                                };
+                                let key = Rc::as_ptr(&pctx) as usize;
+                                if let Some(&t) = self.vm.legacy_ctx_this.get(&key) {
+                                    if let Ok(v) = call_member_explicit(
+                                        self.vm,
+                                        &Value::Object(t),
+                                        &name,
+                                        args.clone(),
+                                        t,
+                                        None,
+                                    ) {
+                                        found = Some(v);
+                                        break;
+                                    }
+                                }
+                                p = pctx.parent;
+                            }
+                            match found {
+                                Some(v) => v,
+                                None => return Err(e),
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    };
                     apply_out_writes_to_slots(&mut self.regs, &slots, writes)?;
                     if res_reg != 0 {
                         self.regs.set(res_reg, r)?;
@@ -3431,9 +3556,19 @@ impl<'a> LegacyRun<'a> {
                 }
                 104 | 105 | 106 | 111 => {
                     // SPD, SPDE, SPDEH, SPDS
-                    let obj = self.regs.get(w1)?;
+                    let obj_raw = self.regs.get(w1)?;
+                    let obj = match &obj_raw {
+                        Value::Object(id) => match self.vm.self_bound_target(*id) {
+                            Some(t) => Value::Object(t),
+                            None => obj_raw,
+                        },
+                        _ => obj_raw,
+                    };
                     let name = ctx_data_str(&ctx_local, w2)?;
                     let val = self.regs.get(w3)?;
+                    let caller = self.caller_this();
+                    let val = self.vm.self_bind_value(val, caller);
+
                     let ensure = op != 104;
                     let ignoreprop = op == 111;
                     if !ignoreprop {
@@ -3502,6 +3637,9 @@ impl<'a> LegacyRun<'a> {
                     let obj = self.regs.get(w1)?;
                     let idx = self.regs.get(w2)?;
                     let val = self.regs.get(w3)?;
+                    let caller = self.caller_this();
+                    let val = self.vm.self_bind_value(val, caller);
+
                     let ensure = op != 108;
                     let ignoreprop = op == 113;
                     let caller = self.caller_this();
@@ -3874,6 +4012,20 @@ pub(crate) fn exec_legacy(
     vm: &mut Vm,
     ctx: Rc<LegacyContext>,
     this_obj: Option<ObjId>,
+    args: Vec<Value>,
+    start_ip: usize,
+    self_obj: Option<ObjId>,
+) -> Result<Value, TjsThrow> {
+    vm.legacy_ctx_stack.push(ctx.clone());
+    let r = exec_legacy_inner(vm, ctx, this_obj, args, start_ip, self_obj);
+    vm.legacy_ctx_stack.pop();
+    r
+}
+
+fn exec_legacy_inner(
+    vm: &mut Vm,
+    ctx: Rc<LegacyContext>,
+    this_obj: Option<ObjId>,
     mut args: Vec<Value>,
     start_ip: usize,
     self_obj: Option<ObjId>,
@@ -3883,6 +4035,9 @@ pub(crate) fn exec_legacy(
             "legacy VM call depth exceeded in {} ({})",
             ctx.name, ctx.source_name
         )));
+    }
+    if let Some(to) = this_obj {
+        vm.legacy_ctx_this.insert(Rc::as_ptr(&ctx) as usize, to);
     }
     let base_i = ctx.max_variable_count
         .max(0)
@@ -4198,7 +4353,7 @@ mod tmp_disasm {
                 match op {
                     1 => print!(" const {}", fmt_data(&data, &d.data_spec, code[pc + 2])),
                     84 => print!(" typeofd {}", fmt_data(&data, &d.data_spec, code[pc + 3])),
-                    100 => print!(" calld {}", fmt_data(&data, &d.data_spec, code[pc + 3])),
+                    100 | 101 | 102 => print!(" calld {}", fmt_data(&data, &d.data_spec, code[pc + 3])),
                     103 | 110 => print!(" gpd {}", fmt_data(&data, &d.data_spec, code[pc + 3])),
                     104 | 105 | 106 | 111 => {
                         print!(" spd {}", fmt_data(&data, &d.data_spec, code[pc + 2]))

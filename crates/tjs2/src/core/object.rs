@@ -131,6 +131,10 @@ pub enum ObjectData {
         func: NativeMethodFn,
         this_obj: Option<ObjId>,
     },
+    /// A self-bound object reference (reference `tTJSVariant(dsp, dsp)`, e.g.
+    /// `Layer.font`): member lookups go through `meta` (the target) while
+    /// property hooks run with the target as `this`.
+    SelfBound(ObjId),
 }
 
 /// Cache key for lazily bound class member values on an instance.

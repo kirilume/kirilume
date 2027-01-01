@@ -500,25 +500,40 @@ impl Vm {
                 } else {
                     receiver
                 };
+                // A self-bound reference (e.g. `Layer.font`) provides its own
+                // `this`; otherwise TJSDefaultPropGet receives the caller's
+                // `this` (`ra[-1]`) as objthis: when a stored property object
+                // has no bound ObjThis its getter runs with the current frame's
+                // `this` (e.g. `global._origFontHeightProp` read inside a
+                // property getter whose `this` is the Font instance).
+                // Reference PropGet objthis: `clo.ObjThis ? clo.ObjThis : ra[-1]`.
+                // A receiver value carrying its own objthis (self-bound reference
+                // like `Layer.font`, or a closure/class bound via `incontextof`)
+                // supplies that as objthis; plain values fall back to the
+                // caller's `this`.
+                let self_this = self.self_bound_target(receiver).or_else(|| {
+                    legacy::closure_bound_this(self, &Value::Object(receiver))
+                });
+                let caller_this = self.current_this.last().copied().unwrap_or(self.globals);
+                let default_this = if receiver_is_class {
+                    effective
+                } else if let Some(t) = self_this {
+                    t
+                } else {
+                    caller_this
+                };
                 // A stored legacy property context acts like the reference
                 // TJSDefaultPropGet: invoke its getter with the property
-                // closure's bound ObjThis, or the receiver's selected objthis.
+                // closure's bound ObjThis, or the caller's selected objthis.
                 if let Some((pctx, pthis)) = legacy::legacy_property_getter_info(self, &v) {
-                    let default_this = if receiver_is_class {
-                        effective
-                    } else {
-                        receiver
-                    };
-                    let sel = pthis.unwrap_or(default_this);
+                    // Legacy (TJS2100 bytecode) property closures default their
+                    // ObjThis to the receiver object, unlike Reg property objects.
+                    let legacy_default = if receiver_is_class { effective } else { receiver };
+                    let sel = pthis.unwrap_or(legacy_default);
                     return legacy::call_legacy_property_get(self, &pctx, sel);
                 }
                 if let Value::Object(pid) = &v {
                     if self.is_property_object(*pid) {
-                        let default_this = if receiver_is_class {
-                            effective
-                        } else {
-                            receiver
-                        };
                         // Reference RegisterObjectMember copies class members
                         // into each new instance and unconditionally rebinds
                         // any object value's ObjThis to the instance — including
@@ -527,7 +542,8 @@ impl Vm {
                         // assigned to a class member via `&Class.member = &Prop`)
                         // runs its getter with the instance as `this`.
                         if hit.from_class && !receiver_is_class {
-                            return self.property_object_get_as(*pid, receiver);
+                            let bind_this = self_this.unwrap_or(receiver);
+                            return self.property_object_get_as(*pid, bind_this);
                         }
                         let sel = self.property_object_this(*pid).unwrap_or(default_this);
                         return self.property_object_get(*pid, sel);
@@ -538,7 +554,8 @@ impl Vm {
                 // member closures unbound (ObjThis == NULL). We bind lazily on
                 // read instead of copying.
                 if hit.from_class && !receiver_is_class {
-                    Ok(self.bind_member_value(receiver, v))
+                    let bind_this = self_this.unwrap_or(receiver);
+                    Ok(self.bind_member_value(bind_this, v))
                 } else {
                     Ok(v)
                 }
@@ -546,6 +563,8 @@ impl Vm {
             PropSlot::Accessor { get, .. } => {
                 let this = if self.is_class_object(receiver) {
                     self.effective_class_this(receiver)
+                } else if let Some(t) = self.self_bound_target(receiver) {
+                    t
                 } else {
                     receiver
                 };
@@ -558,7 +577,12 @@ impl Vm {
                     // method from the class object keeps it unbound so a later
                     // call inherits the caller's `this`.
                     let receiver_is_class = self.is_class_object(receiver);
-                    let bound_this = if receiver_is_class { None } else { Some(receiver) };
+                    let self_this = self.self_bound_target(receiver);
+                    let bound_this = if receiver_is_class {
+                        None
+                    } else {
+                        Some(self_this.unwrap_or(receiver))
+                    };
                     let key = BoundKey::NativeMethod(def as *const NativeMemberDef as usize);
                     if let Some(cached) = self.bound_get(receiver, key) {
                         return Ok(cached);
@@ -1246,8 +1270,24 @@ impl Vm {
         let Value::Object(id) = target else {
             return Err(TjsThrow::error("cannot set property on a non-object"));
         };
-        self.ensure_valid(*id)?;
-        if let Some(o) = self.arena.get_mut(*id) {
+        let raw = *id;
+        let host = self.deref_self_bound(raw);
+        self.ensure_valid(host)?;
+        // Installing a property object onto a self-bound receiver (`Layer.font`)
+        // must land on the underlying object (reference property context
+        // ObjThis=NULL), so accesses through the self-bound reference supply
+        // the Font itself as `this`.
+        let val = if host != raw {
+            match &val {
+                Value::Object(pid) if self.is_property_object(*pid) => {
+                    self.bind_property_this(*pid, None)
+                }
+                _ => val,
+            }
+        } else {
+            val
+        };
+        if let Some(o) = self.arena.get_mut(host) {
             match o.props.get_mut(name) {
                 Some(slot) => *slot = PropSlot::Data(val),
                 None => {
@@ -1321,6 +1361,10 @@ impl Vm {
     }
 
     pub(super) fn set_on_object(&mut self, id: ObjId, name: &str, val: Value) -> Result<(), TjsThrow> {
+        // Self-bound references (`Layer.font`): writes land on the target and
+        // hooks run with the target as `this`.
+        let self_this = self.self_bound_target(id);
+        let id = self_this.unwrap_or(id);
         self.ensure_valid(id)?;
         if !self.sticky_props.is_empty() && self.sticky_props.contains(&(id, name.to_string())) {
             return Ok(());

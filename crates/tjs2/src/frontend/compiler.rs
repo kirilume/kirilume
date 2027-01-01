@@ -67,6 +67,14 @@ fn compile_with_mode(
     result_needed: bool,
     pp: &mut PpVars,
 ) -> Result<Program, CompileError> {
+    // The reference TJS2 compiler reads a NUL-terminated wide string, so an
+    // embedded U+0000 ends the source text. Some repacked games append
+    // UTF-16 data after the narrow script text; reference hosts stop at the
+    // first NUL instead of failing with "unexpected character '\u0000'".
+    let src = match src.find('\0') {
+        Some(i) => &src[..i],
+        None => src,
+    };
     let owned;
     let src = if expr_mode {
         owned = format!("{};", src);
@@ -384,6 +392,57 @@ fn collect_top_class_decls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a Stmt>) {
     }
 }
 
+/// Collect property declarations that belong to the top-level context, no
+/// matter how deeply nested in blocks, stopping at function and class bodies.
+/// Reference TJS2 attaches `property` getter/setter contexts to the enclosing
+/// context object when it is created, so top-level properties are visible to
+/// the whole script body (even before their textual position).
+fn collect_top_property_decls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a Stmt>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Property { .. } => out.push(stmt),
+            Stmt::Block(body) => collect_top_property_decls(body, out),
+            Stmt::If { then, else_, .. } => {
+                collect_top_property_decls(std::slice::from_ref(then), out);
+                if let Some(e) = else_ {
+                    collect_top_property_decls(std::slice::from_ref(e), out);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
+                collect_top_property_decls(std::slice::from_ref(body), out);
+            }
+            Stmt::For { init, body, .. } => {
+                if let Some(init) = init {
+                    collect_top_property_decls(std::slice::from_ref(init), out);
+                }
+                collect_top_property_decls(std::slice::from_ref(body), out);
+            }
+            Stmt::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                collect_top_property_decls(std::slice::from_ref(body), out);
+                if let Some((_, catch_body)) = catch {
+                    collect_top_property_decls(std::slice::from_ref(catch_body), out);
+                }
+                if let Some(finally_body) = finally {
+                    collect_top_property_decls(std::slice::from_ref(finally_body), out);
+                }
+            }
+            Stmt::Switch { cases, .. } => {
+                for c in cases {
+                    collect_top_property_decls(&c.body, out);
+                }
+            }
+            Stmt::With { body, .. } => {
+                collect_top_property_decls(std::slice::from_ref(body), out);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Collect every function declaration in a top-level script, descending into
 /// blocks and control-flow statements but not into nested function bodies or
 /// class bodies (reference `tTJSInterCodeContext::Commit` pushes any function
@@ -581,6 +640,7 @@ impl Compiler {
             // whose parent is ctTopLevel — even inside blocks/if/loops — is
             // pushed to NonLocalFunctionDeclVector and registered on `this`
             // in the script prologue, regardless of runtime control flow.
+            self.emit_top_property_hoists(&mut ctx, body)?;
             let mut decls: Vec<&Stmt> = Vec::new();
             collect_top_func_decls(body, &mut decls);
             self.emit_hoisted(&mut ctx, decls.into_iter())?;
@@ -656,6 +716,50 @@ impl Compiler {
         } else {
             ctx.emit(Op::StoreThisMemberIgnore(name.to_string()));
         }
+    }
+
+    /// Hoist top-level `property` declarations into the script prologue:
+    /// reference TJS2 registers them on the context object when it is created,
+    /// so `&laterProperty` / `laterProperty` resolve even before the textual
+    /// declaration point.
+    fn emit_top_property_hoists(
+        &mut self,
+        ctx: &mut FnCtx,
+        body: &[Stmt],
+    ) -> Result<(), CompileError> {
+        let mut props: Vec<&Stmt> = Vec::new();
+        collect_top_property_decls(body, &mut props);
+        for stmt in props {
+            if let Stmt::Property {
+                name,
+                getter,
+                setter,
+            } = stmt
+            {
+                let get_idx = match getter {
+                    Some(m) => Some(self.compile_function(
+                        &format!("{} (getter)", name),
+                        m.params.clone(),
+                        false,
+                        &m.body,
+                        false,
+                    )?),
+                    None => None,
+                };
+                let set_idx = match setter {
+                    Some(m) => Some(self.compile_function(
+                        &format!("{} (setter)", name),
+                        m.params.clone(),
+                        false,
+                        &m.body,
+                        false,
+                    )?),
+                    None => None,
+                };
+                ctx.emit(Op::DefineProperty(name.clone(), get_idx, set_idx));
+            }
+        }
+        Ok(())
     }
 
     fn emit_hoisted<'a, I>(
@@ -1044,7 +1148,9 @@ impl Compiler {
                     None => None,
                 };
                 if ctx.is_top {
-                    ctx.emit(Op::DefineProperty(name.clone(), get_idx, set_idx));
+                    // Top-level properties are hoisted to the script prologue
+                    // (emit_top_property_hoists); nothing to do at this point.
+                    let _ = (get_idx, set_idx);
                 } else {
                     ctx.nested_props.push(PropertyTemplate {
                         name: name.clone(),
@@ -1294,7 +1400,7 @@ impl Compiler {
         members: &[Stmt],
     ) -> Result<u32, CompileError> {
         enum ClassItem {
-            FieldInit(String, Expr),
+            FieldInit(String, Option<Expr>),
             Stmt(Stmt),
         }
 
@@ -1310,9 +1416,7 @@ impl Compiler {
                 Stmt::Var(items) => {
                     for (fname, init) in items {
                         fields.push(fname.clone());
-                        if let Some(e) = init {
-                            class_items.push(ClassItem::FieldInit(fname.clone(), e.clone()));
-                        }
+                        class_items.push(ClassItem::FieldInit(fname.clone(), init.clone()));
                     }
                 }
                 Stmt::FuncDecl {
@@ -1418,8 +1522,16 @@ impl Compiler {
             match item {
                 ClassItem::FieldInit(fname, init) => {
                     ictx.emit(Op::LoadThis);
-                    self.emit_expr(&mut ictx, init)?;
-                    ictx.emit(Op::SetMember(fname.clone()));
+                    match init {
+                        Some(e) => self.emit_expr(&mut ictx, e)?,
+                        None => {
+                            ictx.emit(Op::ConstVoid);
+                        }
+                    }
+                    // Class-body `var` declarations are raw member writes
+                    // (reference class-body declaration uses TJS_IGNOREPROP):
+                    // a derived class field replaces an inherited accessor.
+                    ictx.emit(Op::SetMemberIgnore(fname.clone()));
                     ictx.emit(Op::Pop);
                 }
                 ClassItem::Stmt(s) => {
@@ -1982,6 +2094,17 @@ impl Compiler {
                     }
                     Ok(())
                 }
+                Expr::InContextOf { callee, context } => {
+                    // `&(prop incontextof obj)`: the ignore-prop read applies to
+                    // the callee (an accessor yields its property object instead
+                    // of invoking it), then its context is rebound (reference
+                    // T_INCONTEXTOF passes `param` to the callee codegen).
+                    let wrapped = Expr::IgnoreProp(callee.clone());
+                    self.emit_expr(ctx, &wrapped)?;
+                    self.emit_expr(ctx, context)?;
+                    ctx.emit(Op::InContextOf);
+                    Ok(())
+                }
                 other => self.emit_expr(ctx, other),
             },
             Expr::PropAccess(inner) => {
@@ -2311,6 +2434,33 @@ impl Compiler {
                 ctx.emit(Op::DefaultPropSet);
                 Ok(())
             }
+            Expr::IgnoreProp(inner) => match inner.as_ref() {
+                Expr::WithMember(name) => {
+                    self.emit_with_object(ctx)?;
+                    ctx.emit(Op::LoadLocal(src));
+                    ctx.emit(Op::SetMemberIgnore(name.clone()));
+                    Ok(())
+                }
+                Expr::Member { object, name } => {
+                    self.emit_expr(ctx, object)?;
+                    ctx.emit(Op::LoadLocal(src));
+                    ctx.emit(Op::SetMemberIgnore(name.clone()));
+                    Ok(())
+                }
+                Expr::Index { object, index } => {
+                    self.emit_expr(ctx, object)?;
+                    self.emit_expr(ctx, index)?;
+                    ctx.emit(Op::LoadLocal(src));
+                    ctx.emit(Op::SetIndexIgnore);
+                    Ok(())
+                }
+                Expr::Ident(name) => {
+                    ctx.emit(Op::LoadLocal(src));
+                    ctx.emit(Op::StoreThisMemberIgnore(name.clone()));
+                    Ok(())
+                }
+                _ => Err(CompileError::new(0, "invalid swap target")),
+            },
             _ => Err(CompileError::new(0, "invalid swap target")),
         }
     }

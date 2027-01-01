@@ -231,9 +231,32 @@ pub(crate) fn boot_vm_with_vfs(
     match startup_result {
         Ok(_) => {}
         Err(e) => {
-            let desc = describe_throw(&vm, &e);
-            if !handle_script_error(&mut vm, &handle, e) {
-                return Err(format!("startup failed: {}", desc));
+            // Reference TVPExecuteStartupScript: when startup.tjs throws and a
+            // `System/Initialize.tjs` storage exists, the failure is tolerated
+            // and Initialize.tjs is executed directly instead.
+            let has_init = handle.borrow().storage.exists("System/Initialize.tjs");
+            if has_init {
+                let init_bytes = handle.borrow().storage.read("System/Initialize.tjs");
+                if let Some(init_bytes) = init_bytes {
+                    let r = if tjs2::legacy::is_tjs2_bytecode(&init_bytes) {
+                        vm.eval_bytecode_with_this("System/Initialize.tjs", &init_bytes, None)
+                    } else {
+                        let src =
+                            crate::filesystem::storage::decode_text_file(&init_bytes, None);
+                        vm.eval_source(&src)
+                    };
+                    if let Err(e2) = r {
+                        let desc = describe_throw(&vm, &e2);
+                        if !handle_script_error(&mut vm, &handle, e2) {
+                            return Err(format!("startup failed: {}", desc));
+                        }
+                    }
+                }
+            } else {
+                let desc = describe_throw(&vm, &e);
+                if !handle_script_error(&mut vm, &handle, e) {
+                    return Err(format!("startup failed: {}", desc));
+                }
             }
         }
     }

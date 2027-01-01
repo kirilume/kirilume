@@ -361,8 +361,13 @@ fn gc_push_opt(id: Option<ObjId>, out: &mut Vec<ObjId>) {
 pub(crate) fn layer_gc_state(st: &LayerState, out: &mut Vec<ObjId>) {
     gc_push_opt(st.owner, out);
     gc_push_opt(st.window, out);
-    gc_push_opt(st.parent, out);
-    out.extend(st.children.iter().copied());
+    // Parent/children links are raw ownership links in the reference engine
+    // (`tTJSNI_BaseLayer::Children` stores non-owning pointers), not script
+    // references: a layer stays alive only while script keeps its object.
+    // E.g. Cuffs' `CreateSprCover()` replaces the global `SPR_COVER`: the old
+    // Sprite drops to refcount 0 and its finalizer detaches it from
+    // `win.baseLayer`. Tracing the tree here would keep that stale white cover
+    // above every later scene.
     gc_push_opt(st.action_owner, out);
     gc_push_opt(st.focus_work_layer, out);
     gc_push_opt(st.font_obj, out);

@@ -47,3 +47,8 @@ eframe = { version = "0.38", default-features = false, features = ["wgpu", "defa
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "android-native-activity"] }
 android-activity = { version = "0.6.1", features = ["native-activity"] }
 jni = "0.22"
+libc = "0.2"
+
+[features]
+# Device batch self-test harness; disabled in normal builds.
+autotest = []

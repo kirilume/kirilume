@@ -132,6 +132,12 @@ fn run_game_inner(
         touch_ids: Vec::new(),
         exit_after: auto_exit_ms.map(|ms| Instant::now() + Duration::from_millis(ms)),
         shot_path,
+        auto_tap_ms: std::env::var("KRKR_RS_AUTO_TAP_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|&n| n > 0),
+        next_auto_tap: Instant::now(),
+        next_auto_tap_step: 0,
         last_canvas: None,
         active: true,
         suspended: false,
@@ -259,6 +265,11 @@ struct App {
     touch_ids: Vec<u64>,
     exit_after: Option<Instant>,
     shot_path: Option<String>,
+    /// Optional automated input for flow testing: inject a click + Enter every
+    /// `auto_tap_ms` to advance title screens and dialogue.
+    auto_tap_ms: Option<u64>,
+    next_auto_tap: Instant,
+    next_auto_tap_step: u64,
     last_canvas: Option<(u32, u32, Vec<u8>)>,
     active: bool,
     /// True between `suspended` and `resumed` (Android activity paused, e.g.
@@ -1125,6 +1136,36 @@ impl ApplicationHandler for App {
             self.handle_err(e);
         }
 
+        if let Some(interval) = self.auto_tap_ms {
+            let now_inst = Instant::now();
+            if now_inst >= self.next_auto_tap {
+                self.next_auto_tap = now_inst + Duration::from_millis(interval);
+                let (w, h) = self
+                    .os_window
+                    .as_ref()
+                    .map(|win| {
+                        let sz = win.inner_size();
+                        (sz.width as i64, sz.height as i64)
+                    })
+                    .unwrap_or((1280, 720));
+                // Cycle center / upper-right menu / lower-right skip positions
+                // so title menus ("New Game") and movie skips are reachable.
+                let step = self.next_auto_tap_step;
+                self.next_auto_tap_step = step.wrapping_add(1);
+                let (fx, fy) = match step % 6 {
+                    0 => (0.85, 0.28),
+                    1 => (0.40, 0.51),
+                    2 => (0.85, 0.62),
+                    3 => (0.56, 0.51),
+                    4 => (0.5, 0.55),
+                    _ => (0.82, 0.88),
+                };
+                self.move_pointer((w as f32 * fx) as i64, (h as f32 * fy) as i64);
+                self.button_press(0);
+                self.button_release(0);
+                self.dispatch_key_press(13);
+            }
+        }
         if let Some(deadline) = self.exit_after {
             if Instant::now() >= deadline {
                 if self.last_canvas.is_none() {

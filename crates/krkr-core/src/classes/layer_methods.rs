@@ -2616,6 +2616,19 @@ pub fn layer_assign_images(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<V
     let Some(src) = args.first().and_then(|v| v.as_object()) else {
         return Err(TjsThrow::error("please specify a layer"));
     };
+    if src == this {
+        // Self-assignment is a no-op for pixels (KAGEX EnvGraphicLayer calls
+        // `assignImages(layer)` every frame after drawing). Avoid cloning the
+        // whole bitmap and bumping the pixel version, which would also
+        // invalidate a GPU-published frame and leave the layer blank.
+        let st = vm.native_state_mut::<LayerState>(this)?;
+        if st.image_width > 0 && st.image_height > 0 {
+            st.apply_image_size(st.image_width, st.image_height);
+        }
+        st.clip_enabled = false;
+        mark_render(vm);
+        return Ok(Value::Void);
+    }
     let (pixels, iw, ih, has_prov, province, pw, ph) = {
         let s = vm.native_state::<LayerState>(src)?;
         (
@@ -2700,11 +2713,16 @@ pub fn layer_copy_from_bitmap(vm: &mut Vm, this: ObjId, args: &[Value]) -> Resul
             .map_err(|_| TjsThrow::error("invalid parameter"))?;
         (bs.pixels.clone(), bs.width, bs.height)
     };
+    // Reference `AssignMainImageWithUpdate`: replacing the main image with a
+    // Bitmap adopts that bitmap's dimensions (InternalSetImageSize) and resets
+    // the clip rect; callers then call setSizeToImageSize() themselves.
     let st = vm.native_state_mut::<LayerState>(this)?;
-    if st.image_width != w || st.image_height != h {
-        return Err(TjsThrow::error("destination layer image size mismatch"));
-    }
+    st.image_width = w;
+    st.image_height = h;
+    st.image_left = 0;
+    st.image_top = 0;
     st.pixels = px;
+    st.clip_enabled = false;
     st.touch_image();
     mark_render(vm);
     Ok(Value::Void)

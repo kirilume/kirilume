@@ -33,7 +33,12 @@ fn bitmap_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, T
     }
     if let Value::String(name) = &args[0] {
         let key = arg_num(args, 1, 0x1fffffff);
-        return bitmap_load_impl(vm, this, &name.to_string(), key);
+        // `new Bitmap(filename)` returns the Bitmap instance itself; the
+        // metadata dictionary returned by `Bitmap.load()` is only for method
+        // calls (returning it from the constructor would make `new` yield the
+        // dictionary instead of the bitmap, e.g. Cuffs' global image table).
+        bitmap_load_impl(vm, this, &name.to_string(), key)?;
+        return Ok(Value::Void);
     }
     let w = arg_i64(args, 0).max(0);
     let h = arg_i64(args, 1).max(0);

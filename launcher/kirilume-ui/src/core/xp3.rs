@@ -8,9 +8,52 @@ use std::path::Path;
 
 use super::engine::XP3_MAGIC;
 
+/// Offset of the XP3 archive inside `path`: 0 for a plain archive, or the
+/// first 16-byte aligned mark after the header of a Win32 image ("MZ", e.g.
+/// `xp3enc.dll`). Mirrors `TVPGetXP3ArchiveOffset` in the reference engine.
+pub fn xp3_archive_offset(path: &Path) -> Option<u64> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return None;
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let len = reader.seek(SeekFrom::End(0)).ok()?;
+    if len < XP3_MAGIC.len() as u64 {
+        return None;
+    }
+    let head = read_at(&mut reader, 0, XP3_MAGIC.len())?;
+    if head.as_slice() == XP3_MAGIC {
+        return Some(0);
+    }
+    if head[0] == b'M' && head[1] == b'Z' {
+        const CHUNK: usize = 256 * 1024;
+        let mut offset = 16u64;
+        while offset < len {
+            let want = CHUNK.min((len - offset) as usize);
+            let Some(buf) = read_at(&mut reader, offset, want) else {
+                return None;
+            };
+            let mut p = 0usize;
+            while p + XP3_MAGIC.len() <= buf.len() {
+                if &buf[p..p + XP3_MAGIC.len()] == XP3_MAGIC {
+                    return Some(offset + p as u64);
+                }
+                p += 16;
+            }
+            if buf.len() < CHUNK {
+                break;
+            }
+            offset += CHUNK as u64;
+        }
+    }
+    None
+}
+
 /// True when the XP3 archive at `path` has an entry named `wanted`
 /// (case-insensitive, e.g. `"startup.tjs"`). Malformed archives yield false.
 pub fn xp3_contains_entry(path: &Path, wanted: &str) -> bool {
+    let Some(base) = xp3_archive_offset(path) else {
+        return false;
+    };
     let Ok(file) = std::fs::File::open(path) else {
         return false;
     };
@@ -18,19 +61,13 @@ pub fn xp3_contains_entry(path: &Path, wanted: &str) -> bool {
     let Ok(len) = reader.seek(SeekFrom::End(0)) else {
         return false;
     };
-    if len < XP3_MAGIC.len() as u64 {
-        return false;
-    }
-    if read_at(&mut reader, 0, XP3_MAGIC.len()) != Some(XP3_MAGIC.to_vec()) {
-        return false;
-    }
     let wanted = wanted.to_ascii_lowercase();
-    let mut stream_pos = XP3_MAGIC.len() as u64;
+    let mut stream_pos = base + XP3_MAGIC.len() as u64;
     loop {
         let Some(ofs_bytes) = read_at(&mut reader, stream_pos, 8) else {
             return false;
         };
-        let index_ofs = u64::from_le_bytes(ofs_bytes.try_into().unwrap());
+        let index_ofs = base + u64::from_le_bytes(ofs_bytes.try_into().unwrap());
         if index_ofs >= len {
             return false;
         }

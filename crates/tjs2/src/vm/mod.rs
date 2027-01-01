@@ -179,6 +179,11 @@ pub struct Vm {
     pub(crate) legacy_slot_pool: Vec<Vec<Option<i32>>>,
     /// Recycled register buffers for legacy bytecode frames.
     pub(crate) legacy_reg_pool: Vec<Vec<Value>>,
+    /// Last `this` seen for each legacy context (keyed by `Rc` pointer), used
+    /// to resolve free identifiers through the definition-context chain.
+    pub(crate) legacy_ctx_this: HashMap<usize, ObjId>,
+    /// Active legacy execution contexts (innermost last).
+    pub(crate) legacy_ctx_stack: Vec<std::rc::Rc<crate::legacy::LegacyContext>>,
     /// When > 0, dictionary `this` lookups fall back to the global object.
     /// Used while running `finalize` callbacks (engine-internal invalidation).
     pub(crate) dict_global_fallback: u32,
@@ -387,6 +392,8 @@ impl Vm {
             arg_pool: Vec::new(),
             legacy_slot_pool: Vec::new(),
             legacy_reg_pool: Vec::new(),
+            legacy_ctx_this: HashMap::new(),
+            legacy_ctx_stack: Vec::new(),
             dict_global_fallback: 0,
             pp_vars: crate::preprocess::PpVars::default(),
             eval_cache: HashMap::with_hasher(FxBuildHasher::default()),
@@ -638,6 +645,9 @@ impl Vm {
                 }
                 ObjectData::Native(store) => {
                     store.gc_children(&mut work);
+                }
+                ObjectData::SelfBound(t) => {
+                    gc_push(&mut work, &marks, *t);
                 }
                 ObjectData::None => {}
             }
@@ -1120,6 +1130,7 @@ impl Vm {
         class: &'static NativeClassDef,
         state: Box<dyn NativeState>,
     ) -> Result<(), TjsThrow> {
+        let obj = self.deref_self_bound(obj);
         let o = self
             .arena
             .get_mut(obj)
@@ -1267,6 +1278,9 @@ impl Vm {
 
     /// Access the native state of type `T` attached to `this`.
     pub fn native_state<T: NativeState>(&self, this: ObjId) -> Result<&T, TjsThrow> {
+        // Self-bound references (e.g. `Layer.font`) stand for the target
+        // object; native state always lives on the target.
+        let this = self.deref_self_bound(this);
         let o = self
             .arena
             .get(this)
@@ -1275,11 +1289,14 @@ impl Vm {
             ObjectData::Native(store) => store
                 .find::<T>()
                 .ok_or_else(|| TjsThrow::error("native instance type mismatch")),
-            _ => Err(TjsThrow::error("object has no native state")),
+            _ => {
+                Err(TjsThrow::error("object has no native state"))
+            }
         }
     }
 
     pub fn native_state_mut<T: NativeState>(&mut self, this: ObjId) -> Result<&mut T, TjsThrow> {
+        let this = self.deref_self_bound(this);
         let o = self
             .arena
             .get_mut(this)

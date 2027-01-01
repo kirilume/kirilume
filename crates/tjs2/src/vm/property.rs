@@ -3,6 +3,49 @@
 use super::*;
 
 impl Vm {
+    /// A value carrying `ObjThis = target` itself (reference
+    /// `tTJSVariant(dsp, dsp)`, e.g. `Layer.font`). Member operations treat
+    /// the target as the effective `this` while resolving through `meta`.
+    pub fn self_bound(&mut self, target: ObjId) -> Value {
+        let mut o = ScriptObject::plain();
+        o.meta = Some(target);
+        o.data = ObjectData::SelfBound(target);
+        Value::Object(self.alloc_obj(o))
+    }
+
+    /// Reference `tTJSVariant` carrying `ObjThis = object` itself (the `this`
+    /// register is `SetObject(objthis, objthis)`): storing `this` into a member
+    /// keeps the binding so later member reads run property hooks with the
+    /// stored object as `this` (e.g. FontHook stores `owner.font = this`).
+    /// Wrap `val` when it is exactly the current frame's `this`.
+    pub(crate) fn self_bind_value(&mut self, val: Value, this_id: ObjId) -> Value {
+        if let Value::Object(id) = &val {
+            let id = *id;
+            if id == this_id
+                && !matches!(
+                    self.arena.get(id).map(|o| &o.data),
+                    Some(ObjectData::SelfBound(_)) | Some(ObjectData::Closure(_)) | Some(ObjectData::Class(_))
+                )
+            {
+                return self.self_bound(id);
+            }
+        }
+        val
+    }
+
+    /// The target object when `id` is a self-bound reference.
+    pub(crate) fn self_bound_target(&self, id: ObjId) -> Option<ObjId> {
+        match self.arena.get(id).map(|o| &o.data) {
+            Some(ObjectData::SelfBound(t)) => Some(*t),
+            _ => None,
+        }
+    }
+
+    /// Resolve a self-bound reference to the object it stands for.
+    pub(crate) fn deref_self_bound(&self, id: ObjId) -> ObjId {
+        self.self_bound_target(id).unwrap_or(id)
+    }
+
     pub(crate) fn new_simple_prop(&mut self, value: Value) -> ObjId {
         let mut store = NativeStore::new();
         store.components.push(NativeComponent {

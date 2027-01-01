@@ -113,7 +113,14 @@ pub fn layer_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value
         }
     }
     if let Some(h) = host_handle(vm) {
-        h.borrow_mut().layers.push(this);
+        let mut hb = h.borrow_mut();
+        hb.layers.push(this);
+        // A new layer often replaces a script reference to an older layer
+        // (e.g. `SPR_COVER = new Sprite(...)`). Parent/child links are not
+        // script references, so sweep unreachable layers at the next idle
+        // poll to run their finalizers (detach from the parent) promptly,
+        // matching TJS2 refcount destruction.
+        hb.timer_gc_requested = true;
     }
     if let Some(pid) = parent {
         crate::classes::layer_core::add_child_end(vm, pid, this);
@@ -819,7 +826,10 @@ fn layer_get_font(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
     let existing = vm.native_state::<LayerState>(this)?.font_obj;
     if let Some(f) = existing {
         if vm.arena.get(f).is_some() {
-            return Ok(Value::Object(f));
+            // Reference `*result = tTJSVariant(dsp, dsp)`: the font value
+            // carries ObjThis = the font object itself, so member writes like
+            // `layer.font.face = ...` run property hooks with the font as this.
+            return Ok(vm.self_bound(f));
         }
     }
     let f = new_font_instance(vm)?;
@@ -834,7 +844,7 @@ fn layer_get_font(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
         }
     }
     vm.native_state_mut::<LayerState>(this)?.font_obj = Some(f);
-    Ok(Value::Object(f))
+    Ok(vm.self_bound(f))
 }
 
 fn layer_get_name(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {

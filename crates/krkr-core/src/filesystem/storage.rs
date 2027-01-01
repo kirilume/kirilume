@@ -92,6 +92,11 @@ pub struct StorageManager {
     pub save_dir_str: String,
     auto_paths: Vec<AutoEntry>,
     mounts: Vec<ArchiveMount>,
+    /// Mount index of the project data archive when the game was opened from
+    /// an archive file (reference `TVPProjectData` = `data.xp3>`): relative
+    /// storage names resolve against its root before any auto path. `None`
+    /// for directory projects (the loose project directory is the root).
+    project_archive: Option<usize>,
     /// XP3 extraction/content filter hook registered by the `xp3filter`
     /// plugin (`xp3filter.tjs` isolated VM).
     xp3_filter: RefCell<Option<Box<dyn Xp3FilterHook>>>,
@@ -195,6 +200,28 @@ pub fn pick_main_archive(vfs: &dyn Vfs, base_dir: &Path) -> Option<PathBuf> {
     if vfs.is_file(&base_dir.join("startup.tjs")) {
         return None;
     }
+    // Win32 images with an appended XP3 archive (e.g. `xp3enc.dll`) can be
+    // the game data itself: accept the first other file that boots.
+    if let Ok(entries) = vfs.list_dir(base_dir) {
+        let mut others: Vec<String> = entries
+            .into_iter()
+            .filter(|n| !n.to_ascii_lowercase().ends_with(".xp3"))
+            .collect();
+        others.sort();
+        for name in &others {
+            let p = base_dir.join(name);
+            if !vfs.is_file(&p) {
+                continue;
+            }
+            if let Ok(src) = vfs.open_read(&p) {
+                if let Ok(a) = Xp3Archive::open_source(src) {
+                    if a.exists("startup.tjs") {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
     archives.first().map(|n| base_dir.join(n))
 }
 
@@ -238,6 +265,7 @@ impl StorageManager {
             save_dir_str,
             auto_paths: Vec::new(),
             mounts: Vec::new(),
+            project_archive: None,
             xp3_filter: RefCell::new(None),
             local_dir_cache: RefCell::new(HashMap::new()),
             resolve_misses: RefCell::new(HashSet::new()),
@@ -261,7 +289,8 @@ impl StorageManager {
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "data.xp3".to_string());
-            sm.mount_archive_file(&name, "", &f)?;
+            let idx = sm.mount_archive_file(&name, "", &f)?;
+            sm.project_archive = Some(idx);
         } else if let Some(main) = pick_main_archive(sm.vfs.as_ref(), &sm.base_dir) {
             // Auto-mount the main archive: data.xp3 when present, otherwise
             // the game's real main archive (main.xp3, 启动游戏.xp3, ...).
@@ -860,8 +889,18 @@ impl StorageManager {
         } else {
             Cow::Borrowed(name)
         };
-        // External absolute path (outside the game dir).
-        if name_slash.len() >= 2 && name_slash.as_bytes()[1] == b':' {
+        // Absolute path (Windows drive, or a POSIX path such as Android's
+        // `/storage/...`): only an actual loose file resolves. Reference
+        // `TVPGetPlacedPath` checks the file media first; a non-existent
+        // absolute path must not fall through to the archive root (games test
+        // for loose overlay files with `System.exePath + "name"` and treat a
+        // hit from the archive as a different code path, e.g. a patch script
+        // disabling `Scripts.execStorage` when `TextTagConverter.tjs` looks
+        // present).
+        let absolute = name_slash.starts_with('/')
+            || name_slash.starts_with('\\')
+            || (name_slash.len() >= 2 && name_slash.as_bytes()[1] == b':');
+        if absolute {
             let p = PathBuf::from(name_slash.as_ref());
             if p.is_file() {
                 return Some(Found {
@@ -869,6 +908,25 @@ impl StorageManager {
                     location: Location::Local(p),
                 });
             }
+            // The absolute path may refer to our own base directory through a
+            // different spelling (e.g. `/sdcard/...` vs canonicalized
+            // `/storage/emulated/0/...`, or a doubled base prefix). Check the
+            // normalized loose file under base_dir before giving up, but never
+            // fall through to an archive root: games test for loose overlay
+            // files via `System.exePath + "name"` and treat an archive hit as
+            // a different code path (anti-tamper patch scripts).
+            let rel = self.strip_base(&name_slash);
+            let rel = rel.trim_start_matches('/');
+            if !rel.is_empty() {
+                let local = self.base_dir.join(rel);
+                if local.is_file() {
+                    return Some(Found {
+                        placed: rel.to_string(),
+                        location: Location::Local(local),
+                    });
+                }
+            }
+            return None;
         }
         // Explicit archive member name: "<archive>><member>" (as returned by
         // Storages.getPlacedPath for files inside an XP3 mount).
@@ -929,6 +987,38 @@ impl StorageManager {
             ),
             None => "",
         };
+        // Reference `TVPGetPlacedPath` searches the current folder first:
+        // for an archive project the project data archive's root is checked
+        // before any auto path (so a patch archive cannot shadow root entries
+        // of the main data archive); for a loose directory project the files
+        // in the directory win.
+        let abs_like = name_slash.starts_with('/')
+            || name_slash.starts_with('\\')
+            || (name_slash.len() >= 2 && name_slash.as_bytes()[1] == b':');
+        if !abs_like {
+            if let Some(mount) = self.project_archive {
+                let entry = match &self.mounts[mount].archive {
+                    MountedArchive::Xp3(a) => a.find_lower(rel_lower).map(|e| e.name.clone()),
+                    MountedArchive::Custom(b) => b.find(rel_ref),
+                };
+                if let Some(entry_name) = entry {
+                    return Some(Found {
+                        placed: format!("{}>{}", self.mounts[mount].archive_path, rel_ref),
+                        location: Location::Archive {
+                            mount,
+                            name: entry_name,
+                        },
+                    });
+                }
+            } else if self.local_dir_exists("") {
+                if let Some(p) = self.local_candidate(rel_ref) {
+                    return Some(Found {
+                        placed: rel_ref.to_string(),
+                        location: Location::Local(p),
+                    });
+                }
+            }
+        }
         let mut key_buf = String::new();
         // Later-added auto paths have higher priority.
         let plan = self.auto_plan();
@@ -1728,11 +1818,51 @@ pub fn decode_text(bytes: &[u8]) -> String {
         let (cow, _, _) = encoding_rs::UTF_16BE.decode(&bytes[2..]);
         return cow.into_owned();
     }
+    // UTF-16LE without a usable BOM: some repacked loose scripts lost their
+    // BOM (turned into U+FFFD bytes by an editor) but the body is still
+    // UTF-16LE (e.g. a repacked `patch.tjs`). Detect a sustained ASCII+NUL
+    // run and decode from its start.
+    if let Some(off) = detect_utf16le_no_bom(bytes) {
+        let (cow, _, _) = encoding_rs::UTF_16LE.decode(&bytes[off..]);
+        return cow.into_owned();
+    }
     if let Ok(s) = std::str::from_utf8(bytes) {
         return s.to_string();
     }
     let (cow, _, _) = encoding_rs::SHIFT_JIS.decode(bytes);
     cow.into_owned()
+}
+
+/// Find the start of a UTF-16LE ASCII run (`b'\0'` high bytes) within the
+/// first few bytes. Returns the byte offset of the run.
+fn detect_utf16le_no_bom(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 24 {
+        return None;
+    }
+    for off in 0..=8usize {
+        let units = (bytes.len() - off) / 2;
+        let probe = units.min(48);
+        if probe < 6 {
+            continue;
+        }
+        let mut good = 0usize;
+        let mut lead = 0usize;
+        for i in 0..probe {
+            let lo = bytes[off + 2 * i];
+            let hi = bytes[off + 2 * i + 1];
+            let ok = hi == 0 && (lo >= 0x09 || lo == 0x0a || lo == 0x0d);
+            if ok {
+                good += 1;
+                if good == i + 1 {
+                    lead += 1;
+                }
+            }
+        }
+        if lead >= 6 && good * 100 >= probe * 80 && good * 4 >= units * 2 {
+            return Some(off);
+        }
+    }
+    None
 }
 
 /// Decode an image from storage bytes. Uses `crate::image` first (PNG/JPEG/BMP),

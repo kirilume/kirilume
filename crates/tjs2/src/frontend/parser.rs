@@ -216,7 +216,7 @@ impl Parser {
             Tok::Switch => self.parse_switch(),
             Tok::With => self.parse_with(),
             Tok::Property => self.parse_property_def(),
-            Tok::Function => {
+            Tok::Function if matches!(self.peek_tok(1), Some(Tok::Ident(_))) => {
                 self.advance();
                 let name = self.expect_ident()?;
                 let (params, unnamed_rest) = self.parse_params()?;
@@ -1095,13 +1095,14 @@ impl Parser {
                 Ok(Expr::Ident(s))
             }
             Tok::LParen => {
-                if matches!(self.peek_tok(1), Some(Tok::Const))
+                let const_literal = matches!(self.peek_tok(1), Some(Tok::Const))
                     && matches!(self.peek_tok(2), Some(Tok::RParen))
-                    && matches!(
+                    && (matches!(
                         self.peek_tok(3),
                         Some(Tok::LBracket) | Some(Tok::PercentLBracket)
-                    )
-                {
+                    ) || (matches!(self.peek_tok(3), Some(Tok::Percent))
+                        && matches!(self.peek_tok(4), Some(Tok::LBracket))));
+                if const_literal {
                     // `(const) [ ... ]` / `(const) %[ ... ]`: constant literal.
                     self.advance();
                     self.advance();
@@ -1138,50 +1139,14 @@ impl Parser {
             }
             Tok::PercentLBracket => {
                 self.advance();
-                let mut entries: Vec<(Expr, Expr)> = Vec::new();
-                if !self.at(&Tok::RBracket) {
-                    if self.at(&Tok::Comma) && matches!(self.peek_tok(1), Some(Tok::RBracket)) {
-                        self.advance(); // trailing dummy comma
-                    } else {
-                        loop {
-                            if self.at(&Tok::RBracket) {
-                                break;
-                            }
-                            let literal_key = match (self.peek().clone(), self.peek_tok(1)) {
-                                (Tok::Str(s), Some(Tok::Colon)) => Some(Expr::Str(s)),
-                                (Tok::Ident(s), Some(Tok::Colon)) => Some(Expr::Str(s)),
-                                (Tok::Int(i), Some(Tok::Colon)) => {
-                                    Some(Expr::Str(i.to_string()))
-                                }
-                                (other, Some(Tok::Colon)) => {
-                                    keyword_word(&other).map(|w| Expr::Str(w.to_string()))
-                                }
-                                _ => None,
-                            };
-                            let key = if let Some(k) = literal_key {
-                                self.advance(); // key
-                                self.advance(); // ':'
-                                k
-                            } else {
-                                let k = self.parse_assign()?;
-                                if !self.eat(&Tok::Comma) {
-                                    return Err(CompileError::new(
-                                        self.line(),
-                                        "expected ':' or '=>' after object literal key",
-                                    ));
-                                }
-                                k
-                            };
-                            let value = self.parse_assign()?;
-                            entries.push((key, value));
-                            if !self.eat(&Tok::Comma) {
-                                break;
-                            }
-                        }
-                    }
-                }
-                self.expect(&Tok::RBracket, "']'")?;
-                Ok(Expr::Object(entries))
+                self.parse_dict_literal_entries()
+            }
+            // Reference TJS2 lexes `%` and `[` as separate tokens and the
+            // parser accepts whitespace between them (`% [ ... ]`).
+            Tok::Percent if matches!(self.peek_tok(1), Some(Tok::LBracket)) => {
+                self.advance();
+                self.advance();
+                self.parse_dict_literal_entries()
             }
             Tok::Function => {
                 self.advance();
@@ -1204,6 +1169,53 @@ impl Parser {
                 format!("unexpected token in expression: {:?}", other),
             )),
         }
+    }
+
+    /// Parse the body of a dictionary literal after `%[` / `% [` has been
+    /// consumed (through the closing `]`).
+    fn parse_dict_literal_entries(&mut self) -> Result<Expr, CompileError> {
+        let mut entries: Vec<(Expr, Expr)> = Vec::new();
+        if !self.at(&Tok::RBracket) {
+            if self.at(&Tok::Comma) && matches!(self.peek_tok(1), Some(Tok::RBracket)) {
+                self.advance(); // trailing dummy comma
+            } else {
+                loop {
+                    if self.at(&Tok::RBracket) {
+                        break;
+                    }
+                    let literal_key = match (self.peek().clone(), self.peek_tok(1)) {
+                        (Tok::Str(s), Some(Tok::Colon)) => Some(Expr::Str(s)),
+                        (Tok::Ident(s), Some(Tok::Colon)) => Some(Expr::Str(s)),
+                        (Tok::Int(i), Some(Tok::Colon)) => Some(Expr::Str(i.to_string())),
+                        (other, Some(Tok::Colon)) => {
+                            keyword_word(&other).map(|w| Expr::Str(w.to_string()))
+                        }
+                        _ => None,
+                    };
+                    let key = if let Some(k) = literal_key {
+                        self.advance(); // key
+                        self.advance(); // ':'
+                        k
+                    } else {
+                        let k = self.parse_assign()?;
+                        if !self.eat(&Tok::Comma) {
+                            return Err(CompileError::new(
+                                self.line(),
+                                "expected ':' or '=>' after object literal key",
+                            ));
+                        }
+                        k
+                    };
+                    let value = self.parse_assign()?;
+                    entries.push((key, value));
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+            }
+        }
+        self.expect(&Tok::RBracket, "']'")?;
+        Ok(Expr::Object(entries))
     }
 }
 

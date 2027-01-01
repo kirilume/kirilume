@@ -268,7 +268,10 @@ impl PsbReader {
             self.header.offset_extra_chunk_lengths = Some(rd_u32(&self.data[48..52]));
             self.header.offset_extra_chunk_data = Some(rd_u32(&self.data[52..56]));
         }
-        if version >= 2 && self.header.header_length != 0 && self.header.header_length != hl {
+        // Version 2 has no header-length field: bytes 8..12 hold offsetEncrypt
+        // (unused for v2, e.g. `4` in some retail PSBs). Only v3/v4 carry the
+        // real header length.
+        if version >= 3 && self.header.header_length != 0 && self.header.header_length != hl {
             return Err("psb: unexpected header length".into());
         }
         for o in [

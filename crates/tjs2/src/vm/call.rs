@@ -48,7 +48,7 @@ impl Vm {
         result_needed: bool,
     ) -> Result<(Value, Vec<(usize, Value)>), TjsThrow> {
         let id = match callee {
-            Value::Object(id) => id,
+            Value::Object(id) => self.deref_self_bound(id),
             _ => return Err(TjsThrow::error("not a function")),
         };
         self.ensure_valid(id)?;
@@ -161,7 +161,10 @@ impl Vm {
         this_override: Option<ObjId>,
         result_needed: bool,
     ) -> Result<(Value, Vec<(usize, Value)>), TjsThrow> {
-        let default_this = this_override.unwrap_or_else(|| self.effective_class_this(receiver));
+        let bound_this = self.self_bound_target(receiver);
+        let default_this = this_override.unwrap_or_else(|| {
+            bound_this.unwrap_or_else(|| self.effective_class_this(receiver))
+        });
         let from_class = hit.from_class;
         let receiver_is_class = self.is_class_object(receiver);
         match hit.slot {
@@ -452,6 +455,33 @@ impl Vm {
                 }
             }
         }
+        if let Some(cur) = self.legacy_ctx_stack.last().cloned() {
+            let mut p = cur.parent;
+            let mut depth = 0usize;
+            while let Some(pid) = p {
+                depth += 1;
+                if depth > 32 {
+                    break;
+                }
+                let Some(pctx) = crate::legacy::legacy_ctx_rc(self, pid) else {
+                    break;
+                };
+                let key = std::rc::Rc::as_ptr(&pctx) as usize;
+                if let Some(&t) = self.legacy_ctx_this.get(&key) {
+                    if let Some(hit) = self.resolve_member(t, name)? {
+                        return self.call_member_slot_out(
+                            t,
+                            hit,
+                            name,
+                            args,
+                            Some(t),
+                            result_needed,
+                        );
+                    }
+                }
+                p = pctx.parent;
+            }
+        }
         Err(TjsThrow::error(format!(
             "Member \"{}\" does not exist",
             name
@@ -641,7 +671,7 @@ impl Vm {
                             None => false,
                         }
                     }
-                    ObjectData::None => match o.meta {
+                    ObjectData::SelfBound(_) | ObjectData::None => match o.meta {
                         Some(meta) => self.class_chain_has_name(meta, name),
                         None => false,
                     },

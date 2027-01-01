@@ -48,7 +48,8 @@ const env = {
 console.log(`[android:lib] cargo build -p kirilume-ui --lib --release --target ${target}`);
 const res = spawnSync(
   "cargo",
-  ["build", "-p", "kirilume-ui", "--lib", "--release", "--target", target],
+  ["build", "-p", "kirilume-ui", "--lib", "--release", "--target", target,
+    ...(process.env.KRKR_UI_FEATURES ? ["--features", process.env.KRKR_UI_FEATURES] : [])],
   { cwd: launcherDir, env, stdio: "inherit" },
 );
 if (res.status !== 0) process.exit(res.status ?? 1);

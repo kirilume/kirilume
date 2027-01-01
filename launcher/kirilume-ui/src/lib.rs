@@ -20,6 +20,8 @@ pub(crate) mod time {
 }
 
 pub mod app;
+#[cfg(all(target_os = "android", feature = "autotest"))]
+pub mod autotest;
 pub mod core;
 pub mod engine;
 pub mod gesture;
@@ -478,6 +480,11 @@ fn window_icon() -> Option<egui::IconData> {
 #[cfg(target_os = "android")]
 #[no_mangle]
 pub extern "Rust" fn android_main(app: android_activity::AndroidApp) {
+    // Device batch self-test (opt-in via `--features autotest` builds only).
+    #[cfg(feature = "autotest")]
+    if autotest::maybe_run() {
+        return;
+    }
     if let Some(dir) = app.internal_data_path() {
         let _ = ANDROID_FILES_DIR.set(dir);
     }

@@ -3802,27 +3802,6 @@ fn layer_translate_transform(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result
 
 // ---- text -----------------------------------------------------------------
 
-fn layer_draw_path_string(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
-    let font = args.first().and_then(|v| get_font_arg(vm, v));
-    let app = args.get(1).and_then(|v| get_appearance_arg(vm, v));
-    let x = arg_real(args, 2);
-    let y = arg_real(args, 3);
-    let text = arg_str(args, 4);
-    layer_call(vm, this, |vm, ld, lb| {
-        if let (Some(font), Some(app)) = (font.as_ref(), app.as_ref()) {
-            let path = with_font_face(&font.family_name, |face| {
-                face.map(|face| build_text_path(face, font.em_size as f32, x as f32, y as f32, &text))
-            });
-            if let Some(path) = path {
-                if !path.ops.is_empty() {
-                    draw_path_on_buf(lb, ld, app, &path);
-                }
-            }
-        }
-        Ok(empty_rectf(vm))
-    })
-}
-
 fn layer_draw_string(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value, TjsThrow> {
     let font = args.first().and_then(|v| get_font_arg(vm, v));
     let app = args.get(1).and_then(|v| get_appearance_arg(vm, v));
@@ -4415,7 +4394,6 @@ pub static LAYER_MEMBERS: &[NativeMemberDef] = &[
     m_method("drawPolygon", layer_draw_polygon),
     m_method("drawRectangle", layer_draw_rectangle),
     m_method("drawRectangles", layer_draw_rectangles),
-    m_method("drawPathString", layer_draw_path_string),
     m_method("drawString", layer_draw_string),
     m_method("measureString", layer_measure_string),
     m_method("measureStringInternal", layer_measure_string),
