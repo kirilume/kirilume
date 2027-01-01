@@ -42,7 +42,7 @@ impl Vm {
     }
 
     /// Resolve a self-bound reference to the object it stands for.
-    pub(crate) fn deref_self_bound(&self, id: ObjId) -> ObjId {
+    pub fn deref_self_bound(&self, id: ObjId) -> ObjId {
         self.self_bound_target(id).unwrap_or(id)
     }
 

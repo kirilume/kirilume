@@ -84,8 +84,14 @@ pub fn layer_construct(vm: &mut Vm, this: ObjId, args: &[Value]) -> Result<Value
     if args.len() < 2 {
         return Err(TjsThrow::error("too few arguments"));
     }
-    let window = args.first().and_then(|v| v.as_object());
-    let parent = args.get(1).and_then(|v| v.as_object());
+    let window = args
+        .first()
+        .and_then(|v| v.as_object())
+        .map(|id| vm.deref_self_bound(id));
+    let parent = args
+        .get(1)
+        .and_then(|v| v.as_object())
+        .map(|id| vm.deref_self_bound(id));
     if let Some(pid) = parent {
         if vm.native_state::<LayerState>(pid).is_err() {
             return Err(TjsThrow::error("please specify a layer"));
@@ -152,7 +158,7 @@ fn layer_get_parent(vm: &mut Vm, this: ObjId) -> Result<Value, TjsThrow> {
 }
 
 fn layer_set_parent(vm: &mut Vm, this: ObjId, val: Value) -> Result<(), TjsThrow> {
-    let newp = val.as_object();
+    let newp = val.as_object().map(|id| vm.deref_self_bound(id));
     if let Some(np) = newp {
         if np == this {
             return Err(TjsThrow::error("cannot set self as parent"));

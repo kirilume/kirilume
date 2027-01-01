@@ -461,7 +461,13 @@ impl Vm {
 
     pub(crate) fn call_getter(&mut self, this: ObjId, get: Option<AccessorGetter>) -> Result<Value, TjsThrow> {
         match get {
-            Some(AccessorGetter::Native(f)) => f(self, this),
+            Some(AccessorGetter::Native(f)) => {
+                // Native accessors receive the underlying native instance; a
+                // self-bound script value only exists to carry ObjThis for
+                // script-side member hooks.
+                let this = self.deref_self_bound(this);
+                f(self, this)
+            }
             Some(AccessorGetter::Script(id)) => {
                 self.call_value(Value::Object(id), Some(this), Vec::new())
             }
@@ -477,7 +483,22 @@ impl Vm {
         name: &str,
     ) -> Result<(), TjsThrow> {
         match set {
-            Some(AccessorSetter::Native(f)) => f(self, this, val),
+            Some(AccessorSetter::Native(f)) => {
+                let this = self.deref_self_bound(this);
+                // `set_prop` stores `this` as a self-bound value so script
+                // property hooks keep their ObjThis; native property setters
+                // store native object ids and must see the underlying object
+                // (e.g. `layer.parent = this`), not the temporary wrapper that
+                // the GC will collect.
+                let val = match val {
+                    Value::Object(id) => match self.self_bound_target(id) {
+                        Some(t) => Value::Object(t),
+                        None => Value::Object(id),
+                    },
+                    other => other,
+                };
+                f(self, this, val)
+            }
             Some(AccessorSetter::Script(id)) => {
                 self.call_value(Value::Object(id), Some(this), vec![val])?;
                 Ok(())
