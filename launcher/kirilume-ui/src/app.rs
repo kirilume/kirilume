@@ -134,10 +134,22 @@ pub struct LauncherApp {
     file_access_checked: Option<Instant>,
     /// Android: whether the system grant UI was already opened automatically.
     file_access_prompted: bool,
-    /// Android: game id whose launch target is being changed via the system
-    /// file picker (`None` = picking a new game to add).
+    /// Android: what the system file / folder picker currently under way is
+    /// for (`None` = nothing in flight).
     #[cfg(target_os = "android")]
-    android_pick_for: Option<i64>,
+    android_pick: Option<AndroidPickPurpose>,
+}
+
+/// What a launched Android system picker result should be used for.
+#[cfg(target_os = "android")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AndroidPickPurpose {
+    /// Pick an `.xp3` file to add to the library.
+    AddFile,
+    /// Pick a new launch target for an existing game.
+    ChangeTarget(i64),
+    /// Pick a folder to fill the add dialog's scan path.
+    ScanFolder,
 }
 
 pub struct SelfTest {
@@ -186,7 +198,7 @@ impl LauncherApp {
             file_access_checked: None,
             file_access_prompted: false,
             #[cfg(target_os = "android")]
-            android_pick_for: None,
+            android_pick: None,
             selftest: std::env::var("KIRILUME_SELFTEST")
                 .ok()
                 .filter(|v| !v.trim().is_empty())
@@ -295,38 +307,49 @@ impl LauncherApp {
         }
     }
 
-    /// Poll the Android system file picker launched from the add dialog or
-    /// the detail panel's "更改启动文件…" button.
+    /// Poll the Android system file / folder picker launched from the add
+    /// dialog or the detail panel's "更改启动文件…" button.
     #[cfg(target_os = "android")]
     fn poll_android_pick(&mut self) {
         if !crate::android_pick_pending() {
             return;
         }
         let dest = self.data_dir.join("picked");
-        match crate::poll_android_pick(&dest) {
+        let purpose = self.android_pick;
+        let allow_copy = !matches!(purpose, Some(AndroidPickPurpose::ScanFolder));
+        match crate::poll_android_pick(&dest, allow_copy) {
             crate::AndroidPick::Pending => {}
-            crate::AndroidPick::Canceled => self.android_pick_for = None,
+            crate::AndroidPick::Canceled => self.android_pick = None,
             crate::AndroidPick::Failed => {
-                self.android_pick_for = None;
-                self.toast(ToastKind::Error, "读取所选文件失败");
+                self.android_pick = None;
+                self.toast(ToastKind::Error, "读取所选路径失败");
             }
             crate::AndroidPick::Picked(path) => {
-                if let Some(game_id) = self.android_pick_for.take() {
-                    match self.core.set_launch_target(game_id, &path) {
-                        Ok(updated) => {
-                            if let Some(d) = self.detail.as_mut() {
-                                if d.game_id == game_id {
-                                    d.target_text = updated.path.clone();
-                                    d.status = Some("启动文件已更新".to_string());
+                match purpose.unwrap_or(AndroidPickPurpose::AddFile) {
+                    AndroidPickPurpose::ChangeTarget(game_id) => {
+                        self.android_pick = None;
+                        match self.core.set_launch_target(game_id, &path) {
+                            Ok(updated) => {
+                                if let Some(d) = self.detail.as_mut() {
+                                    if d.game_id == game_id {
+                                        d.target_text = updated.path.clone();
+                                        d.status = Some("启动文件已更新".to_string());
+                                    }
                                 }
+                                self.refresh();
+                                self.toast(ToastKind::Success, "启动文件已更新");
                             }
-                            self.refresh();
-                            self.toast(ToastKind::Success, "启动文件已更新");
+                            Err(e) => self.toast(ToastKind::Error, e.to_string()),
                         }
-                        Err(e) => self.toast(ToastKind::Error, e.to_string()),
                     }
-                } else {
-                    self.scan_path(&path.to_string_lossy(), 1);
+                    AndroidPickPurpose::ScanFolder => {
+                        self.android_pick = None;
+                        self.add_path = path.to_string_lossy().into_owned();
+                    }
+                    AndroidPickPurpose::AddFile => {
+                        self.android_pick = None;
+                        self.scan_path(&path.to_string_lossy(), 1);
+                    }
                 }
             }
         }
@@ -460,6 +483,7 @@ impl eframe::App for LauncherApp {
             self.draw_file_access_gate(ui, &ctx);
         }
         self.block_input_frame = false;
+        crate::ime::end_frame(&ctx);
         self.draw_toasts(&ctx);
     }
 }
@@ -670,11 +694,9 @@ impl LauncherApp {
                     ui.selectable_value(&mut self.sort, SortKey::Playtime, "按时长");
                     ui.selectable_value(&mut self.sort, SortKey::Added, "按添加时间");
                 });
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("搜索标题 / 标签…")
-                    .desired_width(170.0),
-            );
+            crate::ime::text_edit(ui, &mut self.search, |te| {
+                te.hint_text("搜索标题 / 标签…").desired_width(170.0)
+            });
         };
         if compact {
             ui.vertical(|ui| {
@@ -969,12 +991,13 @@ impl LauncherApp {
                         });
                         ui.add_space(4.0);
                         ui.label(RichText::new("标题").size(12.0).color(theme::MUTED));
-                        ui.add(egui::TextEdit::singleline(&mut d.title).desired_width(f32::INFINITY));
+                        crate::ime::text_edit(ui, &mut d.title, |te| {
+                            te.desired_width(f32::INFINITY)
+                        });
                         ui.label(RichText::new("标签（逗号分隔）").size(12.0).color(theme::MUTED));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut d.tags_text)
-                                .desired_width(f32::INFINITY),
-                        );
+                        crate::ime::text_edit(ui, &mut d.tags_text, |te| {
+                            te.desired_width(f32::INFINITY)
+                        });
                         ui.label(RichText::new("启动文件").size(12.0).color(theme::MUTED));
                         ui.add(
                             egui::Label::new(
@@ -1107,20 +1130,25 @@ impl LauncherApp {
             Some("change_target") => {
                 #[cfg(target_os = "android")]
                 {
-                    self.android_pick_for = Some(d.game_id);
-                    if crate::android_pick_file() {
+                    // Open the picker in the folder of the currently selected
+                    // launch file so the user can pick a sibling archive.
+                    let initial = start_dir_of(&d.target_text);
+                    self.android_pick = Some(AndroidPickPurpose::ChangeTarget(d.game_id));
+                    if crate::android_pick_file(&initial) {
                         d.status = Some("请在系统文件选择器中选择 .xp3 主包…".to_string());
                     } else {
-                        self.android_pick_for = None;
+                        self.android_pick = None;
                         d.status = Some("无法打开系统文件选择器".to_string());
                     }
                 }
                 #[cfg(not(target_os = "android"))]
                 {
-                    if let Some(file) = rfd::FileDialog::new()
-                        .add_filter("XP3 归档", &["xp3"])
-                        .pick_file()
-                    {
+                    let mut dlg = rfd::FileDialog::new().add_filter("XP3 归档", &["xp3"]);
+                    let dir = PathBuf::from(start_dir_of(&d.target_text));
+                    if dir.is_dir() {
+                        dlg = dlg.set_directory(dir);
+                    }
+                    if let Some(file) = dlg.pick_file() {
                         match self.core.set_launch_target(d.game_id, &file) {
                             Ok(updated) => {
                                 d.target_text = updated.path.clone();
@@ -1188,15 +1216,9 @@ impl LauncherApp {
                         #[cfg(not(any(target_os = "ios", target_arch = "wasm32")))]
                         {
                             ui.label(RichText::new("选择游戏文件").size(12.0).color(theme::MUTED));
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.add(theme::primary_button("选择游戏文件 (.xp3)")).clicked() {
-                                    action = Some("pick_file");
-                                }
-                                #[cfg(not(target_os = "android"))]
-                                if ui.add(theme::ghost_button("扫描文件夹…")).clicked() {
-                                    action = Some("pick_folder");
-                                }
-                            });
+                            if ui.add(theme::primary_button("选择游戏文件 (.xp3)")).clicked() {
+                                action = Some("pick_file");
+                            }
                             ui.add_space(6.0);
                         }
                         ui.label(
@@ -1209,11 +1231,20 @@ impl LauncherApp {
                         } else {
                             "/storage/emulated/0/Games".to_string()
                         };
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.add_path)
-                                .desired_width(f32::INFINITY)
-                                .hint_text(hint),
-                        );
+                        #[cfg(not(any(target_os = "ios", target_arch = "wasm32")))]
+                        ui.horizontal(|ui| {
+                            let w = (ui.available_width() - 74.0).max(100.0);
+                            crate::ime::text_edit(ui, &mut self.add_path, |te| {
+                                te.desired_width(w).hint_text(hint.as_str())
+                            });
+                            if ui.add(theme::ghost_button("浏览…")).clicked() {
+                                action = Some("browse_path");
+                            }
+                        });
+                        #[cfg(any(target_os = "ios", target_arch = "wasm32"))]
+                        crate::ime::text_edit(ui, &mut self.add_path, |te| {
+                            te.desired_width(f32::INFINITY).hint_text(hint.as_str())
+                        });
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("深度").size(12.0).color(theme::MUTED));
                             ui.add(
@@ -1267,29 +1298,50 @@ impl LauncherApp {
             Some("pick_file") => {
                 #[cfg(target_os = "android")]
                 {
-                    self.android_pick_for = None;
-                    if crate::android_pick_file() {
+                    self.android_pick = Some(AndroidPickPurpose::AddFile);
+                    let init = self.add_path.trim().to_string();
+                    if crate::android_pick_file(&init) {
                         self.show_add = false;
                         return;
                     }
+                    self.android_pick = None;
                     self.toast(ToastKind::Error, "无法打开系统文件选择器");
                 }
                 #[cfg(not(target_os = "android"))]
-                if let Some(file) = rfd::FileDialog::new()
-                    .add_filter("XP3 归档", &["xp3"])
-                    .pick_file()
                 {
-                    self.scan_path(&file.to_string_lossy(), 1);
-                    self.show_add = false;
-                    return;
+                    let mut dlg = rfd::FileDialog::new().add_filter("XP3 归档", &["xp3"]);
+                    let dir = PathBuf::from(start_dir_of(&self.add_path));
+                    if dir.is_dir() {
+                        dlg = dlg.set_directory(dir);
+                    }
+                    if let Some(file) = dlg.pick_file() {
+                        self.scan_path(&file.to_string_lossy(), 1);
+                        self.show_add = false;
+                        return;
+                    }
                 }
             }
-            #[cfg(all(not(target_os = "android"), not(any(target_os = "ios", target_arch = "wasm32"))))]
-            Some("pick_folder") => {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    self.scan_path(&dir.to_string_lossy(), 2);
-                    self.show_add = false;
-                    return;
+            #[cfg(not(any(target_os = "ios", target_arch = "wasm32")))]
+            Some("browse_path") => {
+                #[cfg(target_os = "android")]
+                {
+                    self.android_pick = Some(AndroidPickPurpose::ScanFolder);
+                    let init = self.add_path.trim().to_string();
+                    if !crate::android_pick_folder(&init) {
+                        self.android_pick = None;
+                        self.toast(ToastKind::Error, "无法打开系统文件夹选择器");
+                    }
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    let mut dlg = rfd::FileDialog::new();
+                    let cur = self.add_path.trim();
+                    if !cur.is_empty() && PathBuf::from(cur).is_dir() {
+                        dlg = dlg.set_directory(cur);
+                    }
+                    if let Some(dir) = dlg.pick_folder() {
+                        self.add_path = dir.to_string_lossy().into_owned();
+                    }
                 }
             }
             Some("scan_path") => {
@@ -1412,15 +1464,19 @@ impl LauncherApp {
                         .wrap(),
                     );
                     let mut save_bin = false;
-                    let edit = egui::TextEdit::singleline(&mut self.settings_krkr_bin)
-                        .hint_text("外部引擎可执行文件（可选）");
                     if compact {
-                        ui.add(edit.desired_width(f32::INFINITY));
+                        crate::ime::text_edit(ui, &mut self.settings_krkr_bin, |te| {
+                            te.hint_text("外部引擎可执行文件（可选）")
+                                .desired_width(f32::INFINITY)
+                        });
                         save_bin = ui.add(theme::primary_button("保存")).clicked();
                     } else {
                         ui.horizontal(|ui| {
                             let w = (ui.available_width() - 78.0).max(140.0);
-                            ui.add(edit.desired_width(w));
+                            crate::ime::text_edit(ui, &mut self.settings_krkr_bin, |te| {
+                                te.hint_text("外部引擎可执行文件（可选）")
+                                    .desired_width(w)
+                            });
                             save_bin = ui.add(theme::primary_button("保存")).clicked();
                         });
                     }
@@ -2317,6 +2373,23 @@ fn data_dir() -> PathBuf {
         }
     }
     PathBuf::from("kirilume-data")
+}
+
+/// Directory a file dialog should start in for `path`: the path itself when
+/// it is an existing directory, otherwise its parent directory.
+#[cfg_attr(any(target_os = "ios", target_arch = "wasm32"), allow(dead_code))]
+fn start_dir_of(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let p = PathBuf::from(trimmed);
+    if p.is_dir() {
+        return trimmed.to_string();
+    }
+    p.parent()
+        .map(|d| d.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 fn default_scan_path() -> String {

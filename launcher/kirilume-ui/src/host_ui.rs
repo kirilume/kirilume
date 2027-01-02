@@ -217,11 +217,11 @@ pub fn show(ctx: &egui::Context, dlg: &mut HostUiDialog) -> Option<HostUiAnswer>
                             if !prompt.is_empty() {
                                 ui.label(RichText::new(prompt).color(theme::MUTED).size(13.5));
                             }
-                            let edit = egui::TextEdit::singleline(&mut dlg.input_text)
-                                .desired_width(f32::INFINITY)
-                                .background_color(Color32::from_rgb(10, 13, 24))
-                                .margin(Margin::symmetric(10, 9));
-                            let resp = ui.add(edit);
+                            let resp = crate::ime::text_edit(ui, &mut dlg.input_text, |te| {
+                                te.desired_width(f32::INFINITY)
+                                    .background_color(Color32::from_rgb(10, 13, 24))
+                                    .margin(Margin::symmetric(10, 9))
+                            });
                             if dlg.focus_pending {
                                 resp.request_focus();
                                 dlg.focus_pending = false;

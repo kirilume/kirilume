@@ -26,6 +26,7 @@ pub mod core;
 pub mod engine;
 pub mod gesture;
 pub mod host_ui;
+pub mod ime;
 pub mod theme;
 pub mod touch_gesture;
 pub mod vinput;
@@ -298,8 +299,129 @@ pub fn request_file_access() {
 #[cfg(not(target_os = "android"))]
 pub fn request_file_access() {}
 
-/// Outcome of the Android system file picker launched by
-/// [`android_pick_file`]; poll with [`poll_android_pick`].
+/// Run `f` with the running Android activity on the current thread.
+/// Returns `None` before the activity handle is available (or on JNI errors).
+#[cfg(target_os = "android")]
+fn with_activity<R>(
+    f: impl FnOnce(&mut jni::Env<'_>, &jni::objects::JObject<'_>) -> jni::errors::Result<R>,
+) -> Option<R> {
+    use std::sync::atomic::Ordering;
+
+    use jni::objects::JObject;
+
+    let vm_ptr = ANDROID_VM.load(Ordering::Acquire);
+    let activity_ptr = ANDROID_ACTIVITY.load(Ordering::Acquire);
+    if vm_ptr == 0 || activity_ptr == 0 {
+        return None;
+    }
+    // SAFETY: both pointers were captured from the live `AndroidApp` in
+    // `android_main`; the JVM outlives the process.
+    let vm = unsafe { jni::JavaVM::from_raw(vm_ptr as usize as *mut _) };
+    match vm.attach_current_thread(|env| -> jni::errors::Result<R> {
+        let raw = activity_ptr as jni::sys::jobject;
+        // SAFETY: unowned JNI global reference to the running Activity.
+        let activity = unsafe { env.as_cast_raw::<JObject>(&raw)? };
+        f(env, &activity)
+    }) {
+        Ok(value) => Some(value),
+        Err(e) => {
+            eprintln!("kirilume: jni call failed: {e:?}");
+            None
+        }
+    }
+}
+
+// ---------- Android soft-keyboard bridge (hidden EditText in LauncherActivity) ----------
+
+/// Seed the hidden Android `EditText` with `text` and open the soft keyboard.
+/// No-op off Android.
+#[cfg(target_os = "android")]
+pub fn android_ime_show(text: &str) {
+    let _ = with_activity(|env, activity| {
+        let jtext = env.new_string(text)?;
+        env.call_method(
+            activity,
+            jni::jni_str!("kirilumeImeShow"),
+            jni::jni_sig!("(Ljava/lang/String;)V"),
+            &[jni::JValue::Object(&jtext)],
+        )?;
+        Ok(())
+    });
+}
+
+/// Replace the hidden `EditText` contents (Rust-side edits while the field is
+/// focused on Android).
+#[cfg(target_os = "android")]
+pub fn android_ime_set_text(text: &str) {
+    let _ = with_activity(|env, activity| {
+        let jtext = env.new_string(text)?;
+        env.call_method(
+            activity,
+            jni::jni_str!("kirilumeImeSetText"),
+            jni::jni_sig!("(Ljava/lang/String;)V"),
+            &[jni::JValue::Object(&jtext)],
+        )?;
+        Ok(())
+    });
+}
+
+/// Close the Android soft keyboard and release the hidden `EditText` focus.
+#[cfg(target_os = "android")]
+pub fn android_ime_hide() {
+    let _ = with_activity(|env, activity| {
+        env.call_method(
+            activity,
+            jni::jni_str!("kirilumeImeHide"),
+            jni::jni_sig!("()V"),
+            &[],
+        )?;
+        Ok(())
+    });
+}
+
+/// Monotonic counter bumped by the hidden `EditText` on every text change.
+#[cfg(target_os = "android")]
+pub fn android_ime_seq() -> i64 {
+    with_activity(|env, activity| {
+        let class = env.get_object_class(activity)?;
+        Ok(env
+            .get_static_field(&class, jni::jni_str!("imeSeq"), jni::jni_sig!("J"))?
+            .j()?)
+    })
+    .unwrap_or(0)
+}
+
+/// Current `(seq, text)` of the hidden Android `EditText` (includes the
+/// in-progress IME composition, so pinyin candidates show up live).
+#[cfg(target_os = "android")]
+pub fn android_ime_state() -> (i64, String) {
+    with_activity(|env, activity| {
+        use jni::objects::JString;
+        let class = env.get_object_class(activity)?;
+        let seq = env
+            .get_static_field(&class, jni::jni_str!("imeSeq"), jni::jni_sig!("J"))?
+            .j()?;
+        let text_val = env.get_static_field(
+            &class,
+            jni::jni_str!("imeText"),
+            jni::jni_sig!("Ljava/lang/String;"),
+        )?;
+        if text_val.is_null() {
+            return Ok((seq, String::new()));
+        }
+        let text_obj = text_val.l()?;
+        let jstr = env.cast_local::<JString>(text_obj)?;
+        let text: String = jstr.mutf8_chars(env)?.into();
+        Ok((seq, text))
+    })
+    .unwrap_or((0, String::new()))
+}
+
+// ---------- Android system file / folder picker ----------
+
+/// Outcome of the Android system file/folder picker launched by
+/// [`android_pick_file`] / [`android_pick_folder`]; poll with
+/// [`poll_android_pick`].
 pub enum AndroidPick {
     Pending,
     Canceled,
@@ -313,7 +435,8 @@ static ANDROID_PICK_SEEN: std::sync::atomic::AtomicI64 = std::sync::atomic::Atom
 static ANDROID_PICK_PENDING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Whether a picker launched by [`android_pick_file`] is awaiting a result.
+/// Whether a picker launched by [`android_pick_file`] / [`android_pick_folder`]
+/// is awaiting a result.
 pub fn android_pick_pending() -> bool {
     #[cfg(target_os = "android")]
     {
@@ -326,71 +449,67 @@ pub fn android_pick_pending() -> bool {
 }
 
 /// Open the Android system document picker (`ACTION_OPEN_DOCUMENT`) to choose
-/// an `.xp3` archive. Returns `false` when the picker could not be started;
-/// callers poll [`poll_android_pick`] for the result.
+/// an `.xp3` archive, starting in `initial_dir` when it maps to a storage
+/// folder. Returns `false` when the picker could not be started; callers poll
+/// [`poll_android_pick`] for the result.
 #[cfg(target_os = "android")]
-pub fn android_pick_file() -> bool {
-    use std::sync::atomic::Ordering;
-
-    use jni::objects::JObject;
-
-    let vm_ptr = ANDROID_VM.load(Ordering::Acquire);
-    let activity_ptr = ANDROID_ACTIVITY.load(Ordering::Acquire);
-    if vm_ptr == 0 || activity_ptr == 0 {
-        return false;
-    }
-    // SAFETY: both pointers were captured from the live `AndroidApp` in
-    // `android_main`; the JVM outlives the process.
-    let vm = unsafe { jni::JavaVM::from_raw(vm_ptr as usize as *mut _) };
-    let res = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
-        let raw = activity_ptr as jni::sys::jobject;
-        // SAFETY: unowned JNI global reference to the running Activity.
-        let activity = unsafe { env.as_cast_raw::<JObject>(&raw)? };
+pub fn android_pick_file(initial_dir: &str) -> bool {
+    let started = with_activity(|env, activity| {
+        let jdir = env.new_string(initial_dir)?;
         env.call_method(
-            &activity,
+            activity,
             jni::jni_str!("kirilumeStartPick"),
-            jni::jni_sig!("()V"),
-            &[],
+            jni::jni_sig!("(Ljava/lang/String;)V"),
+            &[jni::JValue::Object(&jdir)],
         )?;
         Ok(())
-    });
-    if let Err(e) = res {
-        eprintln!("kirilume: kirilumeStartPick failed: {e:?}");
-        false
-    } else {
-        ANDROID_PICK_PENDING.store(true, Ordering::Release);
-        true
+    })
+    .is_some();
+    if started {
+        ANDROID_PICK_PENDING.store(true, std::sync::atomic::Ordering::Release);
     }
+    started
 }
 
-/// Poll the Android system picker result; a picked content URI is copied into
-/// `dest_dir` and returned as a local file path the launcher can open.
+/// Open the Android system folder picker (`ACTION_OPEN_DOCUMENT_TREE`),
+/// starting in `initial_dir` when it maps to a storage folder. Returns `false`
+/// when the picker could not be started; callers poll [`poll_android_pick`].
 #[cfg(target_os = "android")]
-pub fn poll_android_pick(dest_dir: &std::path::Path) -> AndroidPick {
-    use std::sync::atomic::Ordering;
+pub fn android_pick_folder(initial_dir: &str) -> bool {
+    let started = with_activity(|env, activity| {
+        let jdir = env.new_string(initial_dir)?;
+        env.call_method(
+            activity,
+            jni::jni_str!("kirilumeStartPickTree"),
+            jni::jni_sig!("(Ljava/lang/String;)V"),
+            &[jni::JValue::Object(&jdir)],
+        )?;
+        Ok(())
+    })
+    .is_some();
+    if started {
+        ANDROID_PICK_PENDING.store(true, std::sync::atomic::Ordering::Release);
+    }
+    started
+}
 
-    use jni::objects::{JObject, JString};
+/// Poll the Android system picker result. The picked document URI is first
+/// resolved to its real path on shared storage (`/storage/emulated/0/...`);
+/// only when the provider hides the real path (and `allow_copy` is set) is the
+/// content copied into `dest_dir` as a fallback.
+#[cfg(target_os = "android")]
+pub fn poll_android_pick(dest_dir: &std::path::Path, allow_copy: bool) -> AndroidPick {
+    use jni::objects::JString;
 
-    if !ANDROID_PICK_PENDING.load(Ordering::Acquire) {
+    if !ANDROID_PICK_PENDING.load(std::sync::atomic::Ordering::Acquire) {
         return AndroidPick::Pending;
     }
-    let vm_ptr = ANDROID_VM.load(Ordering::Acquire);
-    let activity_ptr = ANDROID_ACTIVITY.load(Ordering::Acquire);
-    if vm_ptr == 0 || activity_ptr == 0 {
-        return AndroidPick::Pending;
-    }
-    // SAFETY: both pointers were captured from the live `AndroidApp` in
-    // `android_main`; the JVM outlives the process.
-    let vm = unsafe { jni::JavaVM::from_raw(vm_ptr as usize as *mut _) };
-    let res = vm.attach_current_thread(|env| -> jni::errors::Result<AndroidPick> {
-        let raw = activity_ptr as jni::sys::jobject;
-        // SAFETY: unowned JNI global reference to the running Activity.
-        let activity = unsafe { env.as_cast_raw::<JObject>(&raw)? };
-        let class = env.get_object_class(&activity)?;
+    let res = with_activity(|env, activity| -> jni::errors::Result<AndroidPick> {
+        let class = env.get_object_class(activity)?;
         let seq = env
             .get_static_field(&class, jni::jni_str!("pickedSeq"), jni::jni_sig!("J"))?
             .j()?;
-        if seq == ANDROID_PICK_SEEN.load(Ordering::Acquire) {
+        if seq == ANDROID_PICK_SEEN.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(AndroidPick::Pending);
         }
         let uri_val = env.get_static_field(
@@ -398,15 +517,33 @@ pub fn poll_android_pick(dest_dir: &std::path::Path) -> AndroidPick {
             jni::jni_str!("pickedUri"),
             jni::jni_sig!("Ljava/lang/String;"),
         )?;
-        ANDROID_PICK_SEEN.store(seq, Ordering::Release);
-        ANDROID_PICK_PENDING.store(false, Ordering::Release);
+        ANDROID_PICK_SEEN.store(seq, std::sync::atomic::Ordering::Release);
+        ANDROID_PICK_PENDING.store(false, std::sync::atomic::Ordering::Release);
         if uri_val.is_null() {
             return Ok(AndroidPick::Canceled);
         }
         let uri_obj = uri_val.l()?;
+        // Prefer the real shared-storage path behind the document URI so the
+        // library records `/storage/emulated/0/...` (sibling patch/data files
+        // keep working) instead of a copy in the app-private data dir.
+        let resolved = env.call_method(
+            activity,
+            jni::jni_str!("kirilumePickResolve"),
+            jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"),
+            &[jni::JValue::Object(&uri_obj)],
+        )?;
+        if !resolved.is_null() {
+            let path_obj = resolved.l()?;
+            let jstr = env.cast_local::<JString>(path_obj)?;
+            let path: String = jstr.mutf8_chars(env)?.into();
+            return Ok(AndroidPick::Picked(std::path::PathBuf::from(path)));
+        }
+        if !allow_copy {
+            return Ok(AndroidPick::Failed);
+        }
         let dest = env.new_string(dest_dir.to_string_lossy().as_ref())?;
         let copied = env.call_method(
-            &activity,
+            activity,
             jni::jni_str!("kirilumePickCopy"),
             jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"),
             &[jni::JValue::Object(&uri_obj), jni::JValue::Object(&dest)],
@@ -416,17 +553,23 @@ pub fn poll_android_pick(dest_dir: &std::path::Path) -> AndroidPick {
         }
         let path_obj = copied.l()?;
         let jstr = env.cast_local::<JString>(path_obj)?;
-        let chars = jstr.mutf8_chars(env)?;
-        let path: String = chars.into();
+        let path: String = jstr.mutf8_chars(env)?.into();
         Ok(AndroidPick::Picked(std::path::PathBuf::from(path)))
     });
     match res {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            eprintln!("kirilume: android picker poll failed: {e:?}");
-            AndroidPick::Failed
-        }
+        Some(outcome) => outcome,
+        None => AndroidPick::Failed,
     }
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn android_pick_file(_initial_dir: &str) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn android_pick_folder(_initial_dir: &str) -> bool {
+    false
 }
 
 /// Run the launcher UI on the current thread (desktop entry).

@@ -795,10 +795,9 @@ pub fn show_ime_bar(
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("输入法").size(12.0).color(theme::MUTED));
-                        let te = egui::TextEdit::singleline(&mut panel.ime_text)
-                            .desired_width(220.0)
-                            .hint_text("输入文字发送到游戏");
-                        let r = ui.add(te);
+                        let r = crate::ime::text_edit(ui, &mut panel.ime_text, |te| {
+                            te.desired_width(220.0).hint_text("输入文字发送到游戏")
+                        });
                         if panel.ime_focus_pending {
                             r.request_focus();
                             panel.ime_focus_pending = false;
