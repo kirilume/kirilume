@@ -22,6 +22,34 @@ fn gpu_log(msg: &str) {
 
 pub const FRAME_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
+/// Order a later `LoadOp::Load` render pass after earlier colour-attachment
+/// writes to the same texture.
+///
+/// wgpu's resource tracker keeps a texture in `COLOR_TARGET` between render
+/// passes on the same target and emits no barrier for that transition. Tiled
+/// mobile Vulkan drivers can then reload tiles from stale memory, which shows
+/// up as blocky transparent/blank patches on reused attachments. Round-tripping
+/// the texture through a sampled state before the loading pass forces explicit
+/// colour-write -> attachment-read dependencies to be recorded.
+pub fn sync_before_load_pass(encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture) {
+    encoder.transition_resources(
+        std::iter::empty(),
+        std::iter::once(wgpu::TextureTransition {
+            texture,
+            selector: None,
+            state: wgpu::TextureUses::RESOURCE,
+        }),
+    );
+    encoder.transition_resources(
+        std::iter::empty(),
+        std::iter::once(wgpu::TextureTransition {
+            texture,
+            selector: None,
+            state: wgpu::TextureUses::COLOR_TARGET,
+        }),
+    );
+}
+
 #[derive(Clone)]
 pub struct FrameTexture {
     pub texture: wgpu::Texture,

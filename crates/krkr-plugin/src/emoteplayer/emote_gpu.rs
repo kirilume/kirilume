@@ -808,6 +808,10 @@ fn execute_ops(
                 }
             }
             let end = i;
+            let target_texture = match target {
+                TargetKey::Out => Some(&frame.texture),
+                TargetKey::Mask(slot) => st.masks.get(&slot).map(|m| &m.texture),
+            };
             let (view, _vw, _vh) = match target {
                 TargetKey::Out => (frame.view.clone(), frame.width, frame.height),
                 TargetKey::Mask(slot) => match mask_views.get(&slot) {
@@ -818,6 +822,9 @@ fn execute_ops(
             let load = if pending_clear.remove(&target).unwrap_or(false) {
                 wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
             } else {
+                if let Some(tex) = target_texture {
+                    krkr_core::render::wgpu_ctx::sync_before_load_pass(&mut encoder, tex);
+                }
                 wgpu::LoadOp::Load
             };
             {

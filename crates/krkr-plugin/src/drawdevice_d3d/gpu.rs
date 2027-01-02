@@ -1546,6 +1546,16 @@ fn execute_batch(
         } else {
             None
         };
+        if clear.is_none() {
+            let tex = match key {
+                TargetKey::Out => gpu.frame.as_ref().map(|f| &f.texture),
+                TargetKey::Prev => gpu.prev.as_ref().map(|f| &f.texture),
+                TargetKey::Mask(slot) => gpu.masks.get(&slot).map(|m| &m.texture),
+            };
+            if let Some(tex) = tex {
+                krkr_core::render::wgpu_ctx::sync_before_load_pass(&mut encoder, tex);
+            }
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("krkr-d3d-gpu-pass"),
